@@ -13,13 +13,25 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 
 from .editing import (edit_page, following_flow_indexes, inspect_page, prepare_page,
                       insert_table, infer_table, replace_table, transform_objects,
-                      reorder_objects, rotate_objects)
+                      reorder_objects, rotate_objects, configure_paragraph_option)
 from .rendering import render_image, ensure_font_support
 from .textlayout import extract_text, group_text
 from .fonts import install_font
 
+CONTEXT_BAR_STYLE = """
+QFrame#contextBar { background: #182433; border: 1px solid #3d5063; border-radius: 10px; }
+QFrame#contextBar QLabel, QFrame#contextBar QCheckBox { color: #f4f8fa; }
+QFrame#contextBar QPushButton {
+    background: #263b4b; color: #f4f8fa; border: 1px solid #526a7e; padding: 5px 9px;
+}
+QFrame#contextBar QPushButton:hover { background: #087a63; }
+QFrame#contextBar QPushButton:focus { border-color: #80e2c6; }
+QFrame#contextBar QPushButton:disabled { background: #202e3b; color: #a8b6c2; }
+"""
+
 
 class EditCanvas(QGraphicsView):
+    table_boundary_moved = Signal(str, int, float)
     region_selected = Signal(QRectF)
     rect_changed = Signal(QRectF)
     text_double_clicked = Signal(QPointF)
@@ -41,8 +53,12 @@ class EditCanvas(QGraphicsView):
         self.drag_origin = None
         self.drag_rect = None
         self.guide_items = []
+        self.table_guides = {}
+        self.table_drag = None
 
     def set_page(self, data):
+        self.table_guides = {}
+        self.table_drag = None
         with pdfium.PdfDocument(data) as pdf:
             page = pdf[0]
             try:
@@ -108,6 +124,16 @@ class EditCanvas(QGraphicsView):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             point=self.mapToScene(event.position().toPoint())
+            for item in self.items(event.position().toPoint()):
+                boundary = self.table_guides.get(item)
+                if boundary is not None:
+                    center = item.rect().center()
+                    guide = self.scene().addLine(0, 0, 0, 0, QPen(QColor('#087a63'), 0, Qt.PenStyle.DashLine))
+                    guide.setZValue(9)
+                    self.guide_items.append(guide)
+                    self.table_drag = (*boundary, point, center, guide)
+                    event.accept()
+                    return
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.point_toggled.emit(point);event.accept();return
             if self.selection is not None:
@@ -123,6 +149,18 @@ class EditCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.table_drag is not None:
+            axis, _, origin, center, guide = self.table_drag
+            point = self.mapToScene(event.position().toPoint())
+            rect = self.selection.rect()
+            if axis == 'x':
+                x = max(rect.left(), min(rect.right(), center.x() + point.x() - origin.x()))
+                guide.setLine(x, rect.top(), x, rect.bottom())
+            else:
+                y = max(rect.top(), min(rect.bottom(), center.y() + point.y() - origin.y()))
+                guide.setLine(rect.left(), y, rect.right(), y)
+            event.accept()
+            return
         if self.drag_mode is not None:
             point=self.mapToScene(event.position().toPoint());rect=QRectF(self.drag_rect)
             if self.drag_mode[0]=='move':
@@ -147,6 +185,14 @@ class EditCanvas(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self.table_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            axis, index, origin, _, _ = self.table_drag
+            self.table_drag = None
+            self.clear_guides()
+            delta = self.mapToScene(event.position().toPoint()) - origin
+            self.table_boundary_moved.emit(axis, index, delta.x() if axis == 'x' else delta.y())
+            event.accept()
+            return
         if self.drag_mode is not None and event.button()==Qt.MouseButton.LeftButton:
             rect=QRectF(self.selection.rect()) if self.selection is not None else QRectF()
             self.drag_mode=None;self.drag_origin=None;self.drag_rect=None
@@ -185,18 +231,20 @@ class TableEditorDialog(QDialog):
         self.table=QTableWidget(len(rows),columns)
         for r,row in enumerate(rows):
             for c,value in enumerate(row):self.table.setItem(r,c,QTableWidgetItem(str(value)))
-        self.table.horizontalHeader().setStretchLastSection(True);layout.addWidget(self.table,1)
+        layout.addWidget(self.table,1)
         tools=QHBoxLayout()
         for label,callback in [('إضافة صف',self.add_row),('حذف صف',self.remove_row),('إضافة عمود',self.add_column),('حذف عمود',self.remove_column),
                                ('دمج الخلايا',self.merge_cells),('فك الدمج',self.unmerge_cell)]:
             button=QPushButton(label);button.clicked.connect(callback);tools.addWidget(button)
         self.header=QCheckBox('الصف الأول عنوان');self.header.setChecked(True);self.rtl=QCheckBox('ترتيب الأعمدة من اليمين');self.rtl.setChecked(True)
+        self.rtl.toggled.connect(self.update_table_direction)
+        self.update_table_direction(self.rtl.isChecked())
         tools.addWidget(self.header);tools.addWidget(self.rtl);tools.addStretch();layout.addLayout(tools)
         style=QHBoxLayout();style.addWidget(QLabel('لون الحدود'))
         self.border_color=QComboBox()
         for label,value in [('كحلي','#334e5c'),('أسود','#172a32'),('رمادي','#7b8790'),('أحمر','#b62432')]:self.border_color.addItem(label,value)
         style.addWidget(self.border_color);style.addWidget(QLabel('السُمك'))
-        self.border_width=QDoubleSpinBox();self.border_width.setRange(.25,6);self.border_width.setSingleStep(.25);self.border_width.setValue(1);self.border_width.setMaximumWidth(70);style.addWidget(self.border_width)
+        self.border_width=QDoubleSpinBox();self.border_width.setRange(0,8);self.border_width.setSingleStep(.25);self.border_width.setValue(1);self.border_width.setMaximumWidth(70);style.addWidget(self.border_width)
         style.addWidget(QLabel('لون العنوان'));self.header_color=QComboBox()
         for label,value in [('أزرق فاتح','#dcefe9'),('رمادي فاتح','#e8edf0'),('أحمر فاتح','#f8dfe3'),('بدون لون','#ffffff')]:self.header_color.addItem(label,value)
         style.addWidget(self.header_color);style.addStretch();layout.addLayout(style)
@@ -204,18 +252,51 @@ class TableEditorDialog(QDialog):
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('استخدام الجدول');buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('إلغاء')
         buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
 
-    def add_row(self):self.table.insertRow(self.table.rowCount())
+    def update_table_direction(self, rtl):
+        self.table.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
+
+    def add_row(self):
+        row = self.table.currentRow()
+        for top, _, height, _ in sorted(self.spans()):
+            if top <= row < top + height:
+                row = top + height - 1
+        self.table.insertRow(row + 1 if row >= 0 else self.table.rowCount())
+
     def remove_row(self):
-        if self.table.rowCount()>1:self.table.removeRow(max(0,self.table.currentRow()))
-    def add_column(self):self.table.insertColumn(self.table.columnCount())
+        row = self.table.currentRow()
+        if row < 0 or self.table.rowCount() <= 1:
+            return
+        if any(top <= row < top + height for top, _, height, _ in self.spans()):
+            QMessageBox.information(self, 'حذف الصف', 'فك دمج الخلايا في الصف قبل حذفه.')
+            return
+        self.table.removeRow(row)
+
+    def add_column(self):
+        column = self.table.currentColumn()
+        for _, left, _, width in sorted(self.spans(), key=lambda span: span[1]):
+            if left <= column < left + width:
+                column = left + width - 1
+        self.table.insertColumn(column + 1 if column >= 0 else self.table.columnCount())
+
     def remove_column(self):
-        if self.table.columnCount()>1:self.table.removeColumn(max(0,self.table.currentColumn()))
+        column = self.table.currentColumn()
+        if column < 0 or self.table.columnCount() <= 1:
+            return
+        if any(left <= column < left + width for _, left, _, width in self.spans()):
+            QMessageBox.information(self, 'حذف العمود', 'فك دمج الخلايا في العمود قبل حذفه.')
+            return
+        self.table.removeColumn(column)
     def merge_cells(self):
         ranges=self.table.selectedRanges()
         if len(ranges)!=1:
             QMessageBox.information(self,'دمج الخلايا','حدد نطاقًا مستطيلًا واحدًا من الخلايا أولًا.');return
         area=ranges[0];rows=area.rowCount();columns=area.columnCount()
         if rows==1 and columns==1:return
+        for top, left, height, width in self.spans():
+            if (top <= area.bottomRow() and top + height > area.topRow()
+                    and left <= area.rightColumn() and left + width > area.leftColumn()):
+                QMessageBox.information(self, 'دمج الخلايا', 'فك الدمج الموجود داخل النطاق أولًا.')
+                return
         values=[]
         for row in range(area.topRow(),area.bottomRow()+1):
             for column in range(area.leftColumn(),area.rightColumn()+1):
@@ -298,6 +379,7 @@ class PageEditorDialog(QDialog):
         layout.addLayout(toolbar)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.canvas = EditCanvas(); self.canvas.region_selected.connect(self.pick_region)
+        self.canvas.table_boundary_moved.connect(self.resize_table_boundary)
         self.canvas.rect_changed.connect(self.set_rect)
         self.canvas.text_double_clicked.connect(self.direct_pick)
         self.canvas.delete_requested.connect(self.delete_selected)
@@ -369,8 +451,8 @@ class PageEditorDialog(QDialog):
         quick.addWidget(self.alignment); quick.addWidget(self.auto_fit); quick.addWidget(self.flow_following)
         quick.addStretch(); quick.addWidget(preview);quick.addWidget(self.before_after_button);quick.addWidget(self.delete_button); quick.addWidget(self.apply_button)
         layout.addWidget(self.format_bar);self.format_bar.hide()
-        self.image_bar=QFrame();self.image_bar.setObjectName('imageProperties')
-        self.image_bar.setStyleSheet('QFrame#imageProperties { background:#182433; border:1px solid #3d5063; border-radius:10px; } QFrame#imageProperties QLabel { color:white; } QFrame#imageProperties QPushButton { background:#263b4b; color:white; border:1px solid #435a6c; padding:5px 9px; } QFrame#imageProperties QPushButton:hover { background:#087a63; border-color:#087a63; }')
+        self.image_bar = QFrame(objectName='contextBar')
+        self.image_bar.setStyleSheet(CONTEXT_BAR_STYLE)
         image_quick=QHBoxLayout(self.image_bar);image_quick.setContentsMargins(8,4,8,4);image_quick.setSpacing(5)
         image_quick.addWidget(QLabel('خصائص الصورة'))
         replace=QPushButton('استبدال');replace.clicked.connect(self.replace_selected_image);image_quick.addWidget(replace)
@@ -387,17 +469,24 @@ class PageEditorDialog(QDialog):
         image_delete=QPushButton('حذف');image_delete.setStyleSheet('color:#ff9aa5;');image_delete.clicked.connect(self.delete_selected);image_quick.addWidget(image_delete)
         image_apply=QPushButton('✓ تطبيق');image_apply.clicked.connect(self.apply_change);image_quick.addWidget(image_apply)
         layout.addWidget(self.image_bar);self.image_bar.hide()
-        self.table_bar=QFrame();self.table_bar.setObjectName('tableProperties')
-        self.table_bar.setStyleSheet('QFrame#tableProperties { background:#182433; border:1px solid #3d5063; border-radius:10px; } QFrame#tableProperties QLabel,QFrame#tableProperties QCheckBox { color:white; } QFrame#tableProperties QPushButton { background:#263b4b; color:white; border:1px solid #435a6c; padding:5px 9px; } QFrame#tableProperties QPushButton:hover { background:#087a63; border-color:#087a63; }')
+        self.table_bar = QFrame(objectName='contextBar')
+        self.table_bar.setStyleSheet(CONTEXT_BAR_STYLE)
         table_quick=QHBoxLayout(self.table_bar);table_quick.setContentsMargins(8,4,8,4);table_quick.setSpacing(5)
         table_quick.addWidget(QLabel('خصائص الجدول'))
         edit_cells=QPushButton('تحرير الخلايا');edit_cells.clicked.connect(self.edit_table_values);table_quick.addWidget(edit_cells)
         self.table_header_quick=QCheckBox('صف عنوان');self.table_header_quick.setChecked(True);self.table_header_quick.toggled.connect(self.table_header_changed);table_quick.addWidget(self.table_header_quick)
         self.table_rtl_quick=QCheckBox('من اليمين');self.table_rtl_quick.setChecked(True);self.table_rtl_quick.toggled.connect(self.table_rtl_changed);table_quick.addWidget(self.table_rtl_quick)
         table_quick.addWidget(QLabel('سمك الحدود'));self.table_border_quick=QDoubleSpinBox();self.table_border_quick.setRange(0,8);self.table_border_quick.setSingleStep(.5);self.table_border_quick.setValue(1);self.table_border_quick.setMaximumWidth(70);self.table_border_quick.valueChanged.connect(self.table_border_changed);table_quick.addWidget(self.table_border_quick)
-        table_quick.addStretch();table_apply=QPushButton('✓ تطبيق');table_apply.clicked.connect(self.apply_change);table_quick.addWidget(table_apply)
+        table_quick.addStretch()
+        self.table_preview_button = QPushButton('معاينة الجدول')
+        self.table_preview_button.clicked.connect(self.preview_change)
+        table_quick.addWidget(self.table_preview_button)
+        self.table_compare_button = QPushButton('عرض قبل / بعد')
+        self.table_compare_button.setEnabled(False)
+        self.table_compare_button.clicked.connect(self.toggle_before_after)
+        table_quick.addWidget(self.table_compare_button)
+        table_apply=QPushButton('✓ تطبيق');table_apply.clicked.connect(self.apply_change);table_quick.addWidget(table_apply)
         layout.addWidget(self.table_bar);self.table_bar.hide()
-        self._bar_animations=[]
         # Retain non-visual selection/geometry controls as state holders without
         # showing the former side panel.
         panel.setParent(self); panel.hide()
@@ -425,10 +514,13 @@ class PageEditorDialog(QDialog):
     def reveal_bar(self,bar):
         """Show a contextual bar with a restrained enterprise fade."""
         bar.show();effect=QGraphicsOpacityEffect(bar);bar.setGraphicsEffect(effect);effect.setOpacity(0)
-        animation=QPropertyAnimation(effect,b'opacity',bar);animation.setDuration(150)
+        animation=QPropertyAnimation(effect,b'opacity',effect);animation.setDuration(150)
         animation.setStartValue(0.0);animation.setEndValue(1.0);animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._bar_animations=(self._bar_animations+[animation])[-6:]
-        animation.finished.connect(lambda b=bar:b.setGraphicsEffect(None));animation.start()
+        def clear_effect():
+            if bar.graphicsEffect() is effect:
+                bar.setGraphicsEffect(None)
+        animation.finished.connect(clear_effect, Qt.ConnectionType.QueuedConnection)
+        animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def tool_icon(self,name):
         root=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parents[1]));packaged=root/'icons'/f'{name}.svg';development=Path(__file__).resolve().parents[1]/'assets'/'icons'/f'{name}.svg'
@@ -454,6 +546,7 @@ class PageEditorDialog(QDialog):
             item = QListWidgetItem(label); item.setToolTip(entry.text); self.objects.addItem(item)
         self.loading = False
         self.mode = 'select'; self.image = None; self.text.clear(); self.draft = None
+        self.update_compare_controls()
         self.canvas.set_page(self.data)
         self.direct_editor = None; self.direct_proxy = None; self.direct_toolbar_proxy = None
         self._flow_base_rect = None
@@ -566,7 +659,16 @@ class PageEditorDialog(QDialog):
             return
         if self.draft is not None:
             self.draft = None; self.canvas.set_page(self.data); self.canvas.highlight(self.rect())
-        self.before_after_button.setEnabled(False);self.before_after_button.setText('عرض قبل / بعد');self.showing_after=True
+        self.showing_after = True
+        self.update_compare_controls()
+
+    def update_compare_controls(self):
+        label = 'عرض قبل / بعد'
+        if self.draft is not None:
+            label = 'عرض الأصل' if self.showing_after else 'عرض التعديل'
+        for button in (self.before_after_button, self.table_compare_button):
+            button.setEnabled(self.draft is not None)
+            button.setText(label)
 
     def object_selected(self):
         if self.loading:
@@ -730,12 +832,10 @@ class PageEditorDialog(QDialog):
         font = QFont(self.font.currentFont())
         font.setPointSizeF(self.size.value()); font.setBold(self.bold.isChecked())
         self.direct_editor.setFont(font)
-        option = self.direct_editor.document().defaultTextOption()
-        option.setAlignment({'right': Qt.AlignmentFlag.AlignRight,
-                             'center': Qt.AlignmentFlag.AlignHCenter,
-                             'left': Qt.AlignmentFlag.AlignLeft}.get(
-                                 self.alignment.currentData(), Qt.AlignmentFlag.AlignLeading))
-        self.direct_editor.document().setDefaultTextOption(option)
+        document = self.direct_editor.document()
+        document.setDefaultTextOption(configure_paragraph_option(
+            document.defaultTextOption(), self.alignment.currentData()
+        ))
         color = QColor(self.color.currentData())
         if color.isValid():
             palette = self.direct_editor.palette()
@@ -917,6 +1017,19 @@ class PageEditorDialog(QDialog):
         if self.mode not in ('table','edit_table') or not self.table_rows:return
         dialog=TableEditorDialog(self.table_rows,self)
         dialog.header.setChecked(self.table_header);dialog.rtl.setChecked(self.table_rtl);dialog.border_width.setValue(self.table_border_width)
+        for row, column, height, width in self.table_spans:
+            dialog.table.setSpan(row, column, height, width)
+        for column, width in enumerate(self.table_column_widths or []):
+            dialog.table.setColumnWidth(column, width)
+        for row, height in enumerate(self.table_row_heights or []):
+            dialog.table.setRowHeight(row, height)
+        for selector, value in ((dialog.border_color, self.table_border_color),
+                                (dialog.header_color, self.table_header_color)):
+            index = selector.findData(value)
+            if index < 0:
+                selector.addItem(value, value)
+                index = selector.count() - 1
+            selector.setCurrentIndex(index)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
         self.table_rows=dialog.values();self.table_spans=dialog.spans();self.table_column_widths=dialog.column_widths();self.table_row_heights=dialog.row_heights()
         self.table_header=dialog.header.isChecked();self.table_rtl=dialog.rtl.isChecked();self.table_border_width=dialog.border_width.value()
@@ -975,9 +1088,11 @@ class PageEditorDialog(QDialog):
                 (target.x(),target.y(),target.width(),target.height()))
         rect = self.rect()
         move_indexes=[];move_down=0.0
+        base = self._flow_base_rect
         if (self.mode == 'select' and self.flow_following.isChecked()
-                and self.group_mode.currentData() == 'paragraph' and self._flow_base_rect is not None):
-            move_down=max(0.0,rect.bottom()-self._flow_base_rect.bottom())
+                and self.group_mode.currentData() == 'paragraph' and base is not None
+                and abs(rect.x() - base.x()) <= .1 and abs(rect.y() - base.y()) <= .1):
+            move_down = max(0.0, rect.height() - base.height())
             if move_down>.01:
                 move_indexes=following_flow_indexes(inspect_page(self.data)[2],indexes,
                     (self._flow_base_rect.x(),self._flow_base_rect.y(),self._flow_base_rect.width(),self._flow_base_rect.height()),
@@ -993,7 +1108,11 @@ class PageEditorDialog(QDialog):
     def preview_change(self):
         try:
             self.draft = self.make_change(); self.canvas.set_page(self.draft)
-            self.showing_after=True;self.before_after_button.setEnabled(True);self.before_after_button.setText('عرض الأصل')
+            self.showing_after = True
+            self.update_compare_controls()
+            if self.mode in ('table', 'edit_table'):
+                self.canvas.highlight(self.rect())
+                self.show_table_boundaries()
             self.status.setText('هذه معاينة فقط. اضغط «تطبيق على الصفحة» للاحتفاظ بها داخل المحرر.')
         except Exception as exc:
             QMessageBox.warning(self, 'تعذر التعديل', str(exc))
@@ -1002,7 +1121,56 @@ class PageEditorDialog(QDialog):
         if self.draft is None:return
         self.showing_after=not self.showing_after
         self.canvas.set_page(self.draft if self.showing_after else self.data)
-        self.before_after_button.setText('عرض الأصل' if self.showing_after else 'عرض التعديل')
+        self.update_compare_controls()
+        if self.mode in ('table', 'edit_table'):
+            self.canvas.highlight(self.rect())
+            if self.showing_after:
+                self.show_table_boundaries()
+
+    def table_parts(self, axis):
+        columns = axis == 'x'
+        count = max(map(len, self.table_rows)) if columns else len(self.table_rows)
+        values = self.table_column_widths if columns else self.table_row_heights
+        parts = list(values) if values and len(values) == count else [100] * count
+        return parts[::-1] if columns and self.table_rtl else parts
+
+    def show_table_boundaries(self):
+        rect = self.rect()
+        radius = 5 / self.canvas.transform().m11()
+        for axis in ('x', 'y'):
+            parts = self.table_parts(axis)
+            offset = 0
+            for index, part in enumerate(parts[:-1]):
+                offset += part / sum(parts)
+                x = rect.left() + rect.width() * offset if axis == 'x' else rect.left()
+                y = rect.top() if axis == 'x' else rect.top() + rect.height() * offset
+                handle = self.canvas.scene().addRect(
+                    x-radius, y-radius, radius*2, radius*2,
+                    QPen(QColor('white')), QColor('#087a63'),
+                )
+                handle.setZValue(10)
+                handle.setCursor(Qt.CursorShape.SizeHorCursor if axis == 'x' else Qt.CursorShape.SizeVerCursor)
+                self.canvas.table_guides[handle] = (axis, index)
+
+    def resize_table_boundary(self, axis, index, delta):
+        rect = self.rect()
+        extent = rect.width() if axis == 'x' else rect.height()
+        parts = self.table_parts(axis)
+        total = sum(parts)
+        minimum = min(12 * total / extent, parts[index], parts[index + 1])
+        change = round(max(minimum - parts[index],
+                           min(delta * total / extent, parts[index + 1] - minimum)))
+        if not change:
+            return
+        parts[index] += change
+        parts[index + 1] -= change
+        attribute = 'table_column_widths' if axis == 'x' else 'table_row_heights'
+        previous = getattr(self, attribute)
+        setattr(self, attribute, parts[::-1] if axis == 'x' and self.table_rtl else parts)
+        before = self.draft
+        self.preview_change()
+        if self.draft is before:
+            setattr(self, attribute, previous)
 
     def commit(self, data):
         self.history.append(self.data); self.history = self.history[-30:]

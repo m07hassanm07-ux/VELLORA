@@ -39,6 +39,19 @@ class PageEditingTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([]); ensure_font_support()
 
+    def test_mixed_arabic_text_respects_physical_page_alignment(self):
+        source = prepare_page(text_fixture())
+        text = 'فاتورة INV-2026 رقم 42'
+        left = edit_page(source, text=text, rect=(40, 200, 400, 60), alignment='left')
+        right = edit_page(source, text=text, rect=(40, 200, 400, 60), alignment='right')
+
+        def text_left(data):
+            entries = inspect_page(data)[2]
+            return min(entry.rect[0] for entry in entries if entry.kind == 'text' and entry.rect[1] >= 190)
+
+        self.assertLess(text_left(left), 50)
+        self.assertGreater(text_left(right) - text_left(left), 100)
+
     def test_full_page_text_can_be_rebuilt_and_undone(self):
         dialog = PageEditorDialog(text_fixture())
         original = dialog.data
@@ -157,6 +170,26 @@ class PageEditingTests(unittest.TestCase):
         extracted=' '.join(PdfReader(BytesIO(changed)).pages[0].extract_text().split())
         self.assertIn('longer replacement paragraph',extracted)
 
+    def test_moving_paragraph_does_not_reflow_following_objects(self):
+        dialog = PageEditorDialog(text_fixture())
+        index = next(i for i, entry in enumerate(dialog.entries) if entry.text == 'OLD TEXT')
+        dialog.objects.item(index).setSelected(True)
+        base = QRectF(dialog._flow_base_rect)
+        try:
+            with patch('waraq.editor_dialog.edit_page') as edit:
+                dialog.set_rect(base.translated(0, 20))
+                dialog.make_change()
+                self.assertEqual(edit.call_args.kwargs['move_down'], 0)
+                self.assertEqual(edit.call_args.kwargs['move_indexes'], [])
+                expanded = QRectF(base)
+                expanded.setHeight(base.height() + 20)
+                dialog.set_rect(expanded)
+                dialog.make_change()
+                self.assertAlmostEqual(edit.call_args.kwargs['move_down'], 20, delta=.1)
+                self.assertTrue(edit.call_args.kwargs['move_indexes'])
+        finally:
+            dialog.reject()
+
     def test_paragraph_growth_moves_following_content_without_changing_text(self):
         source=prepare_page(text_fixture());entries=inspect_page(source)[2]
         old=next(entry for entry in entries if entry.text=='OLD TEXT')
@@ -197,6 +230,70 @@ class PageEditingTests(unittest.TestCase):
         selected=QTableWidgetSelectionRange(0,0,0,1);dialog.table.setRangeSelected(selected,True);dialog.merge_cells()
         self.assertEqual(dialog.spans(),[(0,0,1,2)])
         dialog.table.setCurrentCell(0,1);dialog.unmerge_cell();self.assertEqual(dialog.spans(),[])
+
+    def test_table_preview_can_toggle_without_applying(self):
+        editor = PageEditorDialog(text_fixture())
+        self.addCleanup(editor.reject)
+        original = editor.data
+        editor.mode = 'table'
+        editor.table_rows = [['Product', 'Amount'], ['Paper', '12']]
+        editor.set_rect(QRectF(40, 200, 400, 120))
+        editor.table_preview_button.click()
+        self.assertIsNotNone(editor.draft)
+        self.assertEqual(len(editor.canvas.table_guides), 2)
+        before_resize = editor.draft
+        editor.canvas.table_boundary_moved.emit('x', 0, 40)
+        self.assertEqual(editor.table_column_widths, [80, 120])
+        self.assertNotEqual(editor.draft, before_resize)
+        self.assertEqual(editor.data, original)
+        self.assertTrue(editor.table_compare_button.isEnabled())
+        editor.table_compare_button.click()
+        self.assertFalse(editor.showing_after)
+        editor.table_compare_button.click()
+        self.assertTrue(editor.showing_after)
+        editor.set_rect(QRectF(50, 200, 400, 120))
+        self.assertIsNone(editor.draft)
+        self.assertFalse(editor.table_compare_button.isEnabled())
+
+    def test_reopening_pending_table_preserves_formatting(self):
+        editor = PageEditorDialog(text_fixture())
+        self.addCleanup(editor.reject)
+        editor.mode = 'table'
+        editor.table_rows = [['Header', ''], ['A', 'B']]
+        editor.table_spans = [(0, 0, 1, 2)]
+        editor.table_column_widths = [95, 140]
+        editor.table_row_heights = [35, 50]
+        editor.table_border_width = 0
+        editor.table_border_color = '#123456'
+
+        def edit(dialog):
+            dialog.table.item(1, 1).setText('Updated')
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(TableEditorDialog, 'exec', edit):
+            editor.edit_table_values()
+        self.assertEqual(editor.table_rows[1][1], 'Updated')
+        self.assertEqual(editor.table_spans, [(0, 0, 1, 2)])
+        self.assertEqual(editor.table_column_widths, [95, 140])
+        self.assertEqual(editor.table_row_heights, [35, 50])
+        self.assertEqual(editor.table_border_width, 0)
+        self.assertEqual(editor.table_border_color, '#123456')
+
+    def test_table_structure_preserves_merged_cells(self):
+        dialog = TableEditorDialog([['A', 'B'], ['C', 'D'], ['E', 'F']])
+        self.addCleanup(dialog.reject)
+        self.assertEqual(dialog.table.layoutDirection(), Qt.LayoutDirection.RightToLeft)
+        dialog.rtl.setChecked(False)
+        self.assertEqual(dialog.table.layoutDirection(), Qt.LayoutDirection.LeftToRight)
+        dialog.table.setSpan(0, 0, 2, 1)
+        dialog.table.setCurrentCell(0, 0)
+        with patch('waraq.editor_dialog.QMessageBox.information'):
+            dialog.remove_row()
+        self.assertEqual(dialog.table.rowCount(), 3)
+        dialog.add_row()
+        self.assertEqual(dialog.spans(), [(0, 0, 2, 1)])
+        self.assertEqual(dialog.values()[2], ['', ''])
+        self.assertEqual(dialog.values()[3], ['E', 'F'])
 
     def test_table_inference_and_replacement_use_cell_matrix(self):
         entries=[];index=0

@@ -311,6 +311,18 @@ def rotate_objects(data: bytes, indexes, rect, degrees=90) -> bytes:
         finally:page.close()
 
 
+def configure_paragraph_option(option, alignment):
+    """Keep explicit page alignment independent of paragraph direction."""
+    option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    option.setAlignment({
+        'left': Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute,
+        'right': Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute,
+        'center': Qt.AlignmentFlag.AlignHCenter,
+    }.get(alignment, Qt.AlignmentFlag.AlignLeading))
+    return option
+
+
 def _layer(width, height, rect, *, text=None, image=None, size=16, family='Segoe UI', color='#123b48', bold=False,
            alignment='auto', auto_fit=False):
     ensure_font_support()
@@ -332,12 +344,7 @@ def _layer(width, height, rect, *, text=None, image=None, size=16, family='Segoe
         layout.setDocumentMargin(0)
         font = QFont(family); font.setPointSizeF(size); font.setBold(bold)
         layout.setDefaultFont(font)
-        option = layout.defaultTextOption()
-        option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        option.setAlignment({'left': Qt.AlignmentFlag.AlignLeft, 'right': Qt.AlignmentFlag.AlignRight,
-            'center': Qt.AlignmentFlag.AlignHCenter, 'auto': Qt.AlignmentFlag.AlignLeading}.get(alignment, Qt.AlignmentFlag.AlignLeading))
-        layout.setDefaultTextOption(option)
+        layout.setDefaultTextOption(configure_paragraph_option(layout.defaultTextOption(), alignment))
         # Plain text only: PDF text is never interpreted as rich HTML.
         layout.setPlainText(text)
         layout.setTextWidth(w)
