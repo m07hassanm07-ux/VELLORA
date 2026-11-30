@@ -35,6 +35,19 @@ def text_fixture(rotation=0, cropped=False):
 
 
 class PageEditingTests(unittest.TestCase):
+    def test_arabic_sample_preserves_untouched_line_after_replacement(self):
+        from pathlib import Path
+        source = prepare_page((Path(__file__).resolve().parents[1] / 'examples' / 'editing-demo.pdf').read_bytes())
+        indexes = [entry.index for entry in inspect_page(source)[2]
+                   if entry.kind == 'text' and 140 < entry.rect[1] < 210]
+        self.assertTrue(indexes)
+        changed = edit_page(source, indexes, text='تم تحديث النص REF-2026',
+                            rect=(70, 155, 470, 65), alignment='right')
+        with pdfium.PdfDocument(source) as before, pdfium.PdfDocument(changed) as after:
+            original = render_image(before, 0, 1).copy(0, 605, 595, 65)
+            result = render_image(after, 0, 1).copy(0, 605, 595, 65)
+        self.assertEqual(original, result)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([]); ensure_font_support()
@@ -170,6 +183,23 @@ class PageEditingTests(unittest.TestCase):
         extracted=' '.join(PdfReader(BytesIO(changed)).pages[0].extract_text().split())
         self.assertIn('longer replacement paragraph',extracted)
 
+    def test_moving_original_text_keeps_its_pdf_font(self):
+        source = edit_page(prepare_page(text_fixture()), text='Embedded sample',
+                           rect=(60, 220, 300, 50), family='Segoe UI')
+        dialog = PageEditorDialog(source)
+        self.addCleanup(dialog.reject)
+        dialog.group_mode.setCurrentIndex(dialog.group_mode.findData('object'))
+        index = next(i for i, entry in enumerate(dialog.entries) if entry.kind == 'text' and entry.rect[1] > 200)
+        original = dialog.entries[index]
+        dialog.objects.item(index).setSelected(True)
+        dialog.set_rect(dialog._selection_base_rect.translated(18, 24))
+        with patch('waraq.editor_dialog.edit_page', side_effect=AssertionError('Text was rebuilt')):
+            result = dialog.make_change()
+        moved = next(entry for entry in inspect_page(result)[2] if entry.text == original.text and entry.rect[1] > 200)
+        self.assertEqual(moved.family, original.family)
+        self.assertAlmostEqual(moved.rect[0] - original.rect[0], 18, delta=.1)
+        self.assertAlmostEqual(moved.rect[1] - original.rect[1], 24, delta=.1)
+
     def test_moving_paragraph_does_not_reflow_following_objects(self):
         dialog = PageEditorDialog(text_fixture())
         index = next(i for i, entry in enumerate(dialog.entries) if entry.text == 'OLD TEXT')
@@ -241,6 +271,17 @@ class PageEditingTests(unittest.TestCase):
         editor.table_preview_button.click()
         self.assertIsNotNone(editor.draft)
         self.assertEqual(len(editor.canvas.table_guides), 2)
+        editor.direct_pick(QPointF(350, 290))
+        field = editor.canvas.table_cell_proxy.widget()
+        self.assertEqual(field.text(), 'Paper')
+        field.setText('Recycled paper')
+        QTest.keyClick(field, Qt.Key.Key_Return)
+        self.assertEqual(editor.table_rows[1][0], 'Recycled paper')
+        editor.direct_pick(QPointF(350, 290))
+        field = editor.canvas.table_cell_proxy.widget()
+        field.setText('Discarded')
+        QTest.keyClick(field, Qt.Key.Key_Escape)
+        self.assertEqual(editor.table_rows[1][0], 'Recycled paper')
         before_resize = editor.draft
         editor.canvas.table_boundary_moved.emit('x', 0, 40)
         self.assertEqual(editor.table_column_widths, [80, 120])

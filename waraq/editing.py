@@ -12,7 +12,7 @@ import ctypes
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 from pypdf import PdfReader, PdfWriter, Transformation
-from pypdf.generic import RectangleObject
+from pypdf.generic import NameObject, RectangleObject
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMarginsF, QPointF, QRectF, QSizeF, Qt
 from PySide6.QtGui import QAbstractTextDocumentLayout, QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPalette, QPdfWriter, QPen, QTextDocument, QTextOption
 
@@ -105,10 +105,60 @@ def inspect_page(data: bytes) -> tuple[float, float, list[EditableObject]]:
             page.close()
 
 
+def _distinguish_embedded_fonts(data: bytes) -> bytes:
+    """Give same-named embedded Type0 subsets distinct PDF resource identities."""
+    reader = PdfReader(BytesIO(data))
+    resources = reader.pages[0].get('/Resources')
+    fonts = resources.get_object().get('/Font') if resources else None
+    if not fonts:
+        return data
+    groups = {}
+    seen = set()
+    for reference in fonts.get_object().values():
+        font = reference.get_object()
+        if id(font) in seen or font.get('/Subtype') != '/Type0':
+            continue
+        seen.add(id(font))
+        descendants = font.get('/DescendantFonts', [])
+        if len(descendants) != 1:
+            continue
+        descendant = descendants[0].get_object()
+        descriptor = descendant.get('/FontDescriptor')
+        if not descriptor:
+            continue
+        descriptor = descriptor.get_object()
+        if not any(key in descriptor for key in ('/FontFile', '/FontFile2', '/FontFile3')):
+            continue
+        groups.setdefault(str(font.get('/BaseFont', '')), []).append((font, descendant, descriptor))
+
+    if not any(name and len(group) > 1 for name, group in groups.items()):
+        return data
+    occupied = set(groups)
+    index = 0
+    for name, group in groups.items():
+        if not name or len(group) <= 1:
+            continue
+        for font, descendant, descriptor in group:
+            while True:
+                prefix = ''.join(chr(65 + (index // 26**power) % 26) for power in reversed(range(6)))
+                index += 1
+                unique = '/' + prefix + '+' + name.lstrip('/').split('+')[-1]
+                if unique not in occupied:
+                    occupied.add(unique)
+                    break
+            for dictionary, key in ((font, '/BaseFont'), (descendant, '/BaseFont'), (descriptor, '/FontName')):
+                dictionary[NameObject(key)] = NameObject(unique)
+    writer = PdfWriter(clone_from=reader)
+    stream = BytesIO()
+    writer.write(stream)
+    writer.close()
+    return stream.getvalue()
+
+
 def _remove_objects(data: bytes, indexes: list[int], selected_chars=None) -> bytes:
     if not indexes:
         return data
-    with pdfium.PdfDocument(data) as document:
+    with pdfium.PdfDocument(_distinguish_embedded_fonts(data)) as document:
         page = document[0]
         try:
             objects = list(page.get_objects(max_depth=1))

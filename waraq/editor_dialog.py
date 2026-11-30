@@ -3,13 +3,13 @@ from pathlib import Path
 import sys
 
 import pypdfium2 as pdfium
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QSize, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal, QSize, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTransform, QTextCursor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFrame,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFontComboBox, QFormLayout,
     QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QInputDialog,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
-    QTableWidget, QTableWidgetItem, QMenu, QGraphicsOpacityEffect)
+    QTableWidget, QTableWidgetItem, QMenu, QGraphicsOpacityEffect, QLineEdit)
 
 from .editing import (edit_page, following_flow_indexes, inspect_page, prepare_page,
                       insert_table, infer_table, replace_table, transform_objects,
@@ -28,6 +28,23 @@ QFrame#contextBar QPushButton:hover { background: #087a63; }
 QFrame#contextBar QPushButton:focus { border-color: #80e2c6; }
 QFrame#contextBar QPushButton:disabled { background: #202e3b; color: #a8b6c2; }
 """
+
+
+class TableCellInput(QLineEdit):
+    cancelled = Signal()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.cancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class EditCanvas(QGraphicsView):
@@ -55,10 +72,12 @@ class EditCanvas(QGraphicsView):
         self.guide_items = []
         self.table_guides = {}
         self.table_drag = None
+        self.table_cell_proxy = None
 
     def set_page(self, data):
         self.table_guides = {}
         self.table_drag = None
+        self.table_cell_proxy = None
         with pdfium.PdfDocument(data) as pdf:
             page = pdf[0]
             try:
@@ -124,6 +143,12 @@ class EditCanvas(QGraphicsView):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             point=self.mapToScene(event.position().toPoint())
+            if self.table_cell_proxy is not None:
+                if self.table_cell_proxy.geometry().contains(point):
+                    super().mousePressEvent(event)
+                else:
+                    self.table_cell_proxy.widget().cancelled.emit()
+                return
             for item in self.items(event.position().toPoint()):
                 boundary = self.table_guides.get(item)
                 if boundary is not None:
@@ -206,6 +231,9 @@ class EditCanvas(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
+        if self.table_cell_proxy is not None:
+            super().keyPressEvent(event)
+            return
         if self.selection is not None and event.key() in (Qt.Key.Key_Left,Qt.Key.Key_Right,Qt.Key.Key_Up,Qt.Key.Key_Down):
             step=10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
             dx=(-step if event.key()==Qt.Key.Key_Left else step if event.key()==Qt.Key.Key_Right else 0)
@@ -218,6 +246,10 @@ class EditCanvas(QGraphicsView):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self.drag_mode = self.drag_origin = self.drag_rect = self.start = None
+            if self.table_cell_proxy is not None:
+                super().mouseDoubleClickEvent(event)
+                return
             self.text_double_clicked.emit(self.mapToScene(event.position().toPoint()))
             event.accept(); return
         super().mouseDoubleClickEvent(event)
@@ -390,6 +422,7 @@ class PageEditorDialog(QDialog):
         self._direct_sync = False
         self._flow_base_rect = None
         self._selection_base_rect = None
+        self._selection_text_style = None
         panel = QWidget(); panel.setMaximumWidth(395); panel.setMinimumWidth(300)
         controls = QVBoxLayout(panel)
         self.status = QLabel(); self.status.setWordWrap(True); controls.addWidget(self.status)
@@ -712,13 +745,20 @@ class PageEditorDialog(QDialog):
         self.set_rect(bounds)
         self._flow_base_rect = QRectF(bounds) if only_text and self.group_mode.currentData() == 'paragraph' else None
         self._selection_base_rect = QRectF(bounds)
+        self._selection_text_style = self.current_text_style() if only_text else None
         self.status.setText(f'تم تحديد {len(selected)} عنصر. الاستبدال أو الحذف يخص العناصر المحددة فقط.')
         self.pending = False
         if only_text:
             self.open_direct_editor()
+            if self.group_mode.currentData() == 'object':
+                self._selection_base_rect = self.rect()
 
     def direct_pick(self, point):
         """Open the text beneath a double click directly on the page."""
+        if self.mode in ('table', 'edit_table') and self.draft is not None and self.showing_after:
+            if self.rect().contains(point):
+                self.open_table_cell(point)
+            return
         self.pick_region(QRectF(point, point))
         if self.selected_entries() and self.selected_entries()[0].kind == 'text':
             self.open_direct_editor()
@@ -1065,6 +1105,10 @@ class PageEditorDialog(QDialog):
         self.table_header_quick.setChecked(self.table_header);self.table_rtl_quick.setChecked(self.table_rtl);self.table_border_quick.setValue(self.table_border_width)
         self.status.setText(f'تم التعرف على جدول من {len(rows)} صفوف. عدّل حجمه ثم اضغط «تطبيق على الصفحة».')
 
+    def current_text_style(self):
+        return (self.text.toPlainText(), self.font.currentFont().family(), self.size.value(),
+                self.bold.isChecked(), self.color.currentData(), self.alignment.currentData())
+
     def make_change(self):
         if self.mode=='table':
             rect=self.rect();return insert_table(self.data,(rect.x(),rect.y(),rect.width(),rect.height()),self.table_rows,
@@ -1087,6 +1131,23 @@ class PageEditorDialog(QDialog):
                 (source.x(),source.y(),source.width(),source.height()),
                 (target.x(),target.y(),target.width(),target.height()))
         rect = self.rect()
+        original = self._selection_base_rect
+        if (self.mode == 'select' and self.group_mode.currentData() == 'object'
+                and original is not None
+                and self._selection_text_style == self.current_text_style()
+                and abs(rect.width() - original.width()) <= .1
+                and abs(rect.height() - original.height()) <= .1):
+            dx, dy = rect.x() - original.x(), rect.y() - original.y()
+            if abs(dx) <= .1 and abs(dy) <= .1:
+                return self.data
+            bounds = QRectF(*self.selected_entries()[0].rect)
+            for entry in self.selected_entries()[1:]:
+                bounds = bounds.united(QRectF(*entry.rect))
+            target = bounds.translated(dx, dy)
+            return transform_objects(
+                self.data, indexes, (bounds.x(), bounds.y(), bounds.width(), bounds.height()),
+                (target.x(), target.y(), target.width(), target.height()),
+            )
         move_indexes=[];move_down=0.0
         base = self._flow_base_rect
         if (self.mode == 'select' and self.flow_following.isChecked()
@@ -1134,6 +1195,63 @@ class PageEditorDialog(QDialog):
         parts = list(values) if values and len(values) == count else [100] * count
         return parts[::-1] if columns and self.table_rtl else parts
 
+    def open_table_cell(self, point):
+        rect = self.rect()
+        columns = self.table_parts('x')
+        rows = self.table_parts('y')
+
+        def edges(parts, start, length):
+            total = sum(parts)
+            positions = [start]
+            for part in parts:
+                positions.append(positions[-1] + length * part / total)
+            return positions
+
+        xs = edges(columns, rect.left(), rect.width())
+        ys = edges(rows, rect.top(), rect.height())
+        visual = next((i for i, edge in enumerate(xs[1:]) if point.x() <= edge), len(columns)-1)
+        row = next((i for i, edge in enumerate(ys[1:]) if point.y() <= edge), len(rows)-1)
+        column = len(columns)-1-visual if self.table_rtl else visual
+        height = width = 1
+        for top, left, rowspan, colspan in self.table_spans:
+            if top <= row < top+rowspan and left <= column < left+colspan:
+                row, column, height, width = top, left, rowspan, colspan
+                break
+        visual = len(columns)-column-width if self.table_rtl else column
+        old_row = self.table_rows[row]
+        original = old_row[column] if column < len(old_row) else ''
+        field = TableCellInput(original)
+        field.setMinimumSize(0, 0)
+        field.setLayoutDirection(Qt.LayoutDirection.RightToLeft if self.table_rtl else Qt.LayoutDirection.LeftToRight)
+        field.setToolTip('Enter لتأكيد قيمة الخلية، وEsc للإلغاء')
+        proxy = self.canvas.scene().addWidget(field)
+        self.canvas.table_cell_proxy = proxy
+        proxy.setZValue(20)
+        proxy.setGeometry(QRectF(xs[visual], ys[row], xs[visual+width]-xs[visual], ys[row+height]-ys[row]))
+
+        def close_cell():
+            self.canvas.table_cell_proxy = None
+            self.canvas.scene().removeItem(proxy)
+            proxy.deleteLater()
+
+        def commit_cell():
+            value = field.text()
+            close_cell()
+            if value == original:
+                return
+            updated = old_row + [''] * max(0, column+1-len(old_row))
+            updated[column] = value
+            self.table_rows[row] = updated
+            before = self.draft
+            self.preview_change()
+            if self.draft is before:
+                self.table_rows[row] = old_row
+
+        field.cancelled.connect(close_cell)
+        field.returnPressed.connect(commit_cell)
+        field.setFocus()
+        field.selectAll()
+
     def show_table_boundaries(self):
         rect = self.rect()
         radius = 5 / self.canvas.transform().m11()
@@ -1173,10 +1291,16 @@ class PageEditorDialog(QDialog):
             setattr(self, attribute, previous)
 
     def commit(self, data):
+        if data == self.data:
+            self.reload()
+            return
         self.history.append(self.data); self.history = self.history[-30:]
         self.future.clear(); self.data = data; self.reload()
 
     def apply_change(self):
+        if self.canvas.table_cell_proxy is not None:
+            QMessageBox.information(self, 'تحرير الخلية', 'اضغط Enter لتأكيد قيمة الخلية أو Esc لإلغائها قبل تطبيق الجدول.')
+            return
         try:
             self.commit(self.draft if self.draft is not None else self.make_change())
         except Exception as exc:
