@@ -2480,8 +2480,13 @@ class MainWindow(QMainWindow):
             if not ok:return
             merge_label,ok=QInputDialog.getItem(self,'إجراء جديد','دمج الملفات في ناتج واحد؟',['نعم','لا'],0,False)
             if not ok:return
+            ocr_options = {'بدون OCR': '', 'العربية والإنجليزية': 'ara+eng', 'العربية': 'ara', 'الإنجليزية': 'eng'}
+            ocr_label, ok = QInputDialog.getItem(self, 'إجراء جديد', 'التعرف على النص قبل باقي الخطوات:',
+                                                list(ocr_options), 0, False)
+            if not ok:return
             workflow={'name':name.strip(),'rotation':{'بدون تدوير':0,'90°':90,'180°':180,'270°':270}[rotation_label],
-                      'watermark':watermark.strip(),'numbering':numbering_label=='نعم','merge':merge_label=='نعم'}
+                      'watermark':watermark.strip(),'numbering':numbering_label=='نعم','merge':merge_label=='نعم',
+                      'ocr_language':ocr_options[ocr_label]}
             try:
                 workflows=[item for item in workflows if item['name'].casefold()!=workflow['name'].casefold()]
                 workflows.append(workflow);save_workflows(workflows)
@@ -2502,8 +2507,9 @@ class MainWindow(QMainWindow):
         output=QFileDialog.getExistingDirectory(self,'مجلد حفظ النتائج')
         if not output:return
         try:
+            engine = QSettings().value('ocr/engine', '')
             results=run_task(self,f'تشغيل الإجراء: {name}',
-                lambda report,cancelled:execute_workflow(paths,output,workflow,report,cancelled))
+                lambda report,cancelled:execute_workflow(paths,output,workflow,report,cancelled,ocr_engine=engine))
             self.statusBar().showMessage(f'اكتمل الإجراء «{name}»: تم إنشاء {len(results)} ملف.',15000)
             QMessageBox.information(self,'اكتمل الإجراء الدفعي',f'تم إنشاء {len(results)} ملف داخل:\n{output}')
         except JobCancelled:

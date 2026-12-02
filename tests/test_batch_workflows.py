@@ -23,6 +23,25 @@ def pdf_file(path, pages=1):
 
 
 class BatchWorkflowTests(unittest.TestCase):
+    def test_ocr_output_is_used_by_following_batch_steps(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'scan.pdf'
+            recognized = root / 'recognized.pdf'
+            pdf_file(source, 1)
+            pdf_file(recognized, 2)
+            with patch('waraq.batch_workflows.run_ocr', return_value=(recognized.read_bytes(), {})) as ocr:
+                output, = execute_workflow([source], root / 'out', {
+                    'name': 'Archive', 'ocr_language': 'ara+eng', 'rotation': 90, 'numbering': True,
+                })
+            self.assertEqual(ocr.call_args.kwargs['language'], 'ara+eng')
+            pages = PdfReader(output).pages
+            self.assertEqual(len(pages), 2)
+            self.assertEqual(pages[0].rotation, 90)
+            self.assertIn('2', pages[1].extract_text())
+            self.assertEqual(len(PdfReader(source).pages), 1)
+
     def test_merge_never_replaces_source_or_previous_result(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

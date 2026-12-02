@@ -10,7 +10,7 @@ import re
 from pypdf import PdfReader, PdfWriter
 
 from .core import Overlay, atomic_write
-from .ocr import JobCancelled
+from .ocr import JobCancelled, run_ocr
 from .rendering import text_overlay
 
 
@@ -28,8 +28,12 @@ def validate_workflow(value: dict) -> dict:
     if rotation not in (0,90,180,270):raise ValueError('قيمة التدوير غير صالحة.')
     watermark=str(value.get('watermark','')).strip()
     if len(watermark)>300:raise ValueError('نص العلامة المائية طويل جدًا.')
+    ocr_language = value.get('ocr_language', '')
+    if ocr_language not in ('', 'ara', 'eng', 'ara+eng'):
+        raise ValueError('لغة OCR غير مدعومة.')
     return {'name':name,'merge':bool(value.get('merge',False)),'rotation':rotation,
-            'watermark':watermark,'numbering':bool(value.get('numbering',False))}
+            'watermark':watermark,'numbering':bool(value.get('numbering',False)),
+            'ocr_language': ocr_language}
 
 
 def load_workflows(path: Path | None=None) -> list[dict]:
@@ -87,16 +91,30 @@ def _process(reader: PdfReader, workflow: dict, start_number=1, cancelled=None) 
     return writer,number
 
 
-def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None) -> list[Path]:
+def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None, *, ocr_engine=None) -> list[Path]:
     workflow=validate_workflow(workflow);sources=[Path(path) for path in paths];output_dir=Path(output_dir)
     if not sources:raise ValueError('اختر ملف PDF واحدًا على الأقل.')
     if len(sources)>500:raise ValueError('العملية الواحدة محدودة بخمسمائة ملف.')
     output_dir.mkdir(parents=True,exist_ok=True);outputs=[]
+
+    def read_source(path, completed):
+        if not workflow['ocr_language']:
+            return PdfReader(path)
+
+        def report_ocr(done, total, message):
+            if progress:
+                progress(completed, len(sources), f'{path.name} — {message}')
+            return not (cancelled and cancelled())
+
+        data, _ = run_ocr(path.read_bytes(), language=workflow['ocr_language'],
+                          engine=ocr_engine, progress=report_ocr)
+        return PdfReader(BytesIO(data))
+
     if workflow['merge']:
         combined=PdfWriter();number=1
         for index,path in enumerate(sources,1):
             _check_cancelled(cancelled)
-            part,number=_process(PdfReader(path),workflow,number,cancelled)
+            part,number=_process(read_source(path,index-1),workflow,number,cancelled)
             for page in part.pages:combined.add_page(page)
             if progress:progress(index,len(sources),path.name)
         stem = _safe_name(Path(workflow['name'].replace('/', '_').replace('\\', '_') + '.pdf'))
@@ -106,7 +124,7 @@ def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None)
     else:
         for index,path in enumerate(sources,1):
             _check_cancelled(cancelled)
-            writer,_=_process(PdfReader(path),workflow,1,cancelled);stream=BytesIO();writer.write(stream);writer.close()
+            writer,_=_process(read_source(path,index-1),workflow,1,cancelled);stream=BytesIO();writer.write(stream);writer.close()
             _check_cancelled(cancelled)
             outputs.append(_save_result(output_dir, _safe_name(path)+'-processed', stream.getvalue()))
             if progress:progress(index,len(sources),path.name)

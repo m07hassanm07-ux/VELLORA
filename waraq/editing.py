@@ -12,7 +12,7 @@ import ctypes
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 from pypdf import PdfReader, PdfWriter, Transformation
-from pypdf.generic import NameObject, RectangleObject
+from pypdf.generic import NameObject, NumberObject, RectangleObject
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMarginsF, QPointF, QRectF, QSizeF, Qt
 from PySide6.QtGui import QAbstractTextDocumentLayout, QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPalette, QPdfWriter, QPen, QTextDocument, QTextOption
 
@@ -65,7 +65,7 @@ def prepare_page(data: bytes) -> bytes:
     return stream.getvalue()
 
 
-def inspect_page(data: bytes) -> tuple[float, float, list[EditableObject]]:
+def inspect_page(data: bytes, *, ocr_only=False) -> tuple[float, float, list[EditableObject]]:
     with pdfium.PdfDocument(data) as document:
         page = document[0]
         try:
@@ -76,8 +76,9 @@ def inspect_page(data: bytes) -> tuple[float, float, list[EditableObject]]:
                 for index, obj in enumerate(page.get_objects(max_depth=1, textpage=textpage)):
                     if obj.type not in (raw.FPDF_PAGEOBJ_TEXT, raw.FPDF_PAGEOBJ_IMAGE):
                         continue
-                    if obj.type == raw.FPDF_PAGEOBJ_TEXT and raw.FPDFTextObj_GetTextRenderMode(obj) == 3:
-                        continue  # searchable OCR text is not the scanned image
+                    invisible = obj.type == raw.FPDF_PAGEOBJ_TEXT and raw.FPDFTextObj_GetTextRenderMode(obj) == 3
+                    if invisible != ocr_only:
+                        continue
                     l, b, r, t = obj.get_bounds()
                     if r <= 0 or t <= 0 or l >= width or b >= height:
                         continue
@@ -436,7 +437,7 @@ def _layer(width, height, rect, *, text=None, image=None, size=16, family='Segoe
 
 def edit_page(data: bytes, indexes=(), *, text=None, image: QImage | None=None, rect=None,
               size=16, family='Segoe UI', color='#123b48', bold=False, alignment='auto', selected_chars=None,
-              auto_fit=False, move_indexes=(), move_down=0) -> bytes:
+              auto_fit=False, move_indexes=(), move_down=0, invisible_text=False) -> bytes:
     """Delete selected objects and optionally place a new vector-text/image layer.
 
     The caller owns source bytes; a failure returns no replacement and changes
@@ -458,7 +459,19 @@ def edit_page(data: bytes, indexes=(), *, text=None, image: QImage | None=None, 
     changed = _remove_objects(changed, list(indexes), selected_chars)
     reader = PdfReader(BytesIO(changed))
     if layer:
-        reader.pages[0].merge_page(PdfReader(BytesIO(layer)).pages[0])
+        overlay = PdfReader(BytesIO(layer)).pages[0]
+        if invisible_text:
+            contents = overlay.get_contents()
+            operations = []
+            for operands, operator in contents.operations:
+                if operator == b'Tr':
+                    operands = [NumberObject(3)]
+                operations.append((operands, operator))
+                if operator == b'BT':
+                    operations.append(([NumberObject(3)], b'Tr'))
+            contents.operations = operations
+            overlay.replace_contents(contents)
+        reader.pages[0].merge_page(overlay)
     writer = PdfWriter(); writer.append(reader, import_outline=False)
     writer.pdf_header = max(writer.pdf_header, '%PDF-1.7')
     stream = BytesIO(); writer.write(stream); writer.close()

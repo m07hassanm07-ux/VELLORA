@@ -35,6 +35,22 @@ def text_fixture(rotation=0, cropped=False):
 
 
 class PageEditingTests(unittest.TestCase):
+    def test_ocr_correction_changes_search_text_without_changing_page_pixels(self):
+        source = prepare_page(text_fixture())
+        data = edit_page(source, text='WRNG', rect=(60, 230, 220, 45), invisible_text=True)
+        editor = PageEditorDialog(data)
+        self.addCleanup(editor.reject)
+        editor.group_mode.setCurrentIndex(editor.group_mode.findData('ocr'))
+        self.assertTrue(editor.entries)
+        editor.pick_region(QRectF(55, 220, 230, 60))
+        editor.text.setPlainText('CORRECT')
+        editor.apply_change()
+        from waraq.textlayout import extract_text
+        self.assertIn('CORRECT', extract_text(editor.data))
+        self.assertNotIn('WRNG', extract_text(editor.data))
+        with pdfium.PdfDocument(source) as before, pdfium.PdfDocument(editor.data) as after:
+            self.assertEqual(render_image(before, 0, 1), render_image(after, 0, 1))
+
     def test_arabic_sample_preserves_untouched_line_after_replacement(self):
         from pathlib import Path
         source = prepare_page((Path(__file__).resolve().parents[1] / 'examples' / 'editing-demo.pdf').read_bytes())

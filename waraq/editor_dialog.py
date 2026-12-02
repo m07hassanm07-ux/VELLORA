@@ -400,6 +400,8 @@ class PageEditorDialog(QDialog):
         clipboard_menu.addAction('نسخ العنصر',self.copy_selected_element);clipboard_menu.addAction('لصق العنصر',self.paste_element);clipboard_menu.addAction('تكرار العنصر',self.duplicate_selected);clipboard.setMenu(clipboard_menu);toolbar.addWidget(clipboard)
         clipboard_menu.addSeparator()
         clipboard_menu.addAction('تحرير نص الصفحة كاملة…', self.edit_full_page_text)
+        clipboard_menu.addAction('تصحيح نص OCR على الصفحة', lambda: self.group_mode.setCurrentIndex(self.group_mode.findData('ocr')))
+        clipboard_menu.addAction('تحديد الفقرات', lambda: self.group_mode.setCurrentIndex(self.group_mode.findData('paragraph')))
         align=QPushButton('محاذاة');align.setStyleSheet('padding:4px 8px;min-height:18px;');align_menu=QMenu(align)
         for label,target in [('يسار الصفحة','left'),('منتصف أفقي','hcenter'),('يمين الصفحة','right'),
                              ('أعلى الصفحة','top'),('منتصف رأسي','vcenter'),('أسفل الصفحة','bottom')]:
@@ -427,7 +429,7 @@ class PageEditorDialog(QDialog):
         controls = QVBoxLayout(panel)
         self.status = QLabel(); self.status.setWordWrap(True); controls.addWidget(self.status)
         self.group_mode = QComboBox()
-        for label, value in [('تحديد فقرة', 'paragraph'), ('تحديد كلمة', 'word'), ('تحديد العنصر الأصلي', 'object')]:
+        for label, value in [('تحديد فقرة', 'paragraph'), ('تحديد كلمة', 'word'), ('تحديد العنصر الأصلي', 'object'), ('تصحيح نص OCR', 'ocr')]:
             self.group_mode.addItem(label, value)
         self.group_mode.currentIndexChanged.connect(self.reload)
         controls.addWidget(self.group_mode)
@@ -571,8 +573,10 @@ class PageEditorDialog(QDialog):
 
     def reload(self):
         self.loading = True
-        self.width, self.height, self.entries = inspect_page(self.data)
-        self.entries = group_text(self.data, self.entries, self.group_mode.currentData())
+        grouping = self.group_mode.currentData()
+        self.width, self.height, self.entries = inspect_page(self.data, ocr_only=grouping == 'ocr')
+        if grouping != 'ocr':
+            self.entries = group_text(self.data, self.entries, grouping)
         self.objects.clear()
         for entry in self.entries:
             label = ('نص: ' + (entry.text.replace('\n', ' ')[:90] or 'نص غير قابل للاستخراج')) if entry.kind == 'text' else 'صورة'
@@ -581,6 +585,10 @@ class PageEditorDialog(QDialog):
         self.mode = 'select'; self.image = None; self.text.clear(); self.draft = None
         self.update_compare_controls()
         self.canvas.set_page(self.data)
+        if grouping == 'ocr':
+            pen = QPen(QColor('#087a63'), 0, Qt.PenStyle.DotLine)
+            for entry in self.entries:
+                self.canvas.scene().addRect(QRectF(*entry.rect), pen)
         self.direct_editor = None; self.direct_proxy = None; self.direct_toolbar_proxy = None
         self._flow_base_rect = None
         self._selection_base_rect = None
@@ -760,8 +768,6 @@ class PageEditorDialog(QDialog):
                 self.open_table_cell(point)
             return
         self.pick_region(QRectF(point, point))
-        if self.selected_entries() and self.selected_entries()[0].kind == 'text':
-            self.open_direct_editor()
 
     def open_direct_editor(self):
         """Place an editor over the original text box and grow it as needed."""
@@ -1162,9 +1168,11 @@ class PageEditorDialog(QDialog):
             image=self.processed_image() if self.mode in ('image','replace_image') else None,
             rect=(rect.x(), rect.y(), rect.width(), rect.height()), size=self.size.value(),
             family=self.font.currentFont().family(), color=self.color.currentData(), bold=self.bold.isChecked(),
-            alignment=self.alignment.currentData(), selected_chars=self.selected_chars() if self.mode == 'select' else None,
+            alignment=self.alignment.currentData(),
+            selected_chars=(self.selected_chars() or None) if self.mode == 'select' else None,
             auto_fit=self.auto_fit.isChecked() and move_down <= .01,
-            move_indexes=move_indexes, move_down=move_down)
+            move_indexes=move_indexes, move_down=move_down,
+            invisible_text=self.mode == 'select' and self.group_mode.currentData() == 'ocr')
 
     def preview_change(self):
         try:
