@@ -11,6 +11,7 @@ def self_test(destination: str) -> int:
     from PySide6.QtPrintSupport import QPrinter
     from pypdf import PdfReader,PdfWriter
     import pypdfium2 as pdfium
+    import pikepdf
     from . import __version__
     from .core import Document,Overlay
     from .rendering import text_overlay,render_image,ensure_font_support
@@ -28,6 +29,11 @@ def self_test(destination: str) -> int:
     result={'version':__version__,'passed':False}
     try:
         app=QApplication.instance() or QApplication([]);ensure_font_support()
+        with pikepdf.Pdf.new() as probe:
+            probe.add_blank_page(page_size=(595,842))
+            probe_path=folder/'pikepdf-probe.pdf';probe.save(probe_path)
+        with pikepdf.Pdf.open(probe_path) as probe:
+            assert len(probe.pages)==1
         writer=PdfWriter();writer.add_blank_page(595,842);writer.add_blank_page(842,595)
         stream=BytesIO();writer.write(stream)
         model=Document();model.import_bytes('synthetic.pdf',stream.getvalue())
@@ -84,7 +90,7 @@ def self_test(destination: str) -> int:
             'rendered':True,'text_replacement':True,'editor_dialog':True,'search':True,
             'project_roundtrip':True,'review_annotation':True,'worker_process':True})
         result.update({'inline_editor':True,'business_templates':True,'system_fonts':True,
-            'digital_signature':True,'preflight':True})
+            'digital_signature':True,'preflight':True,'pikepdf_runtime':True})
     except Exception as exc:
         import traceback
         result['error']=str(exc) or repr(exc)

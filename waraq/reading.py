@@ -1,6 +1,6 @@
 """Interactive text selection over the rendered page and a Unicode search dock."""
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton, QVBoxLayout, QWidget
 
 
@@ -14,12 +14,16 @@ class PageImage(QLabel):
         self.start = None; self.band = None; self.ratio = 1
         self.selected_rects = []; self.search_rects = []
         self.review_rects=[];self.tool='select'
+        self.detail_tile=None
         self.setCursor(Qt.CursorShape.IBeamCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self); painter.setPen(Qt.PenStyle.NoPen)
+        if self.detail_tile is not None:
+            rect,pixmap=self.detail_tile
+            painter.drawPixmap(rect,pixmap,QRectF(pixmap.rect()))
         for rects, color in ((self.search_rects,QColor(255,193,7,100)),(self.selected_rects,QColor(41,128,205,80))):
             painter.setBrush(color)
             for rect in rects:

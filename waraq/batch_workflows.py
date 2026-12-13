@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from pypdf import PdfReader, PdfWriter
 from .core import Overlay, atomic_write
 from .ocr import JobCancelled, run_ocr
 from .rendering import text_overlay
+from .conversion import ConversionCancelled, export_pdf_office
 
 
 def workflow_path() -> Path:
@@ -31,9 +33,13 @@ def validate_workflow(value: dict) -> dict:
     ocr_language = value.get('ocr_language', '')
     if ocr_language not in ('', 'ara', 'eng', 'ara+eng'):
         raise ValueError('لغة OCR غير مدعومة.')
+    office_format = value.get('office_format', '')
+    if office_format not in ('', 'docx', 'xlsx', 'pptx'):
+        raise ValueError('صيغة Office غير مدعومة.')
     return {'name':name,'merge':bool(value.get('merge',False)),'rotation':rotation,
             'watermark':watermark,'numbering':bool(value.get('numbering',False)),
-            'ocr_language': ocr_language}
+            'ocr_language': ocr_language, 'office_format': office_format,
+            'rotate_before_ocr': bool(value.get('rotate_before_ocr', False))}
 
 
 def load_workflows(path: Path | None=None) -> list[dict]:
@@ -57,10 +63,10 @@ def _safe_name(path: Path) -> str:
     return re.sub(r'[^\w\-. ]','_',path.stem,flags=re.UNICODE).strip(' .') or 'document'
 
 
-def _save_result(directory, stem, data):
+def _save_result(directory, stem, data, extension='pdf'):
     for number in range(1, 10001):
         suffix = '' if number == 1 else f'-{number}'
-        target = directory / f'{stem}{suffix}.pdf'
+        target = directory / f'{stem}{suffix}.{extension}'
         try:
             atomic_write(target, data, overwrite=False)
             return target
@@ -96,6 +102,21 @@ def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None,
     if not sources:raise ValueError('اختر ملف PDF واحدًا على الأقل.')
     if len(sources)>500:raise ValueError('العملية الواحدة محدودة بخمسمائة ملف.')
     output_dir.mkdir(parents=True,exist_ok=True);outputs=[]
+    rotate_first = bool(workflow['ocr_language'] and workflow['rotation'] and workflow['rotate_before_ocr'])
+    page_workflow = {**workflow, 'rotation': 0} if rotate_first else workflow
+
+    def save_result(stem, data):
+        kind = workflow['office_format']
+        if not kind:
+            return _save_result(output_dir, stem, data)
+        with TemporaryDirectory(prefix='vellora-batch-office-') as directory:
+            destination = Path(directory) / f'result.{kind}'
+            try:
+                export_pdf_office(data, destination, kind, lambda: not (cancelled and cancelled()))
+            except ConversionCancelled as exc:
+                raise JobCancelled('أُلغيت العملية الدفعية.') from exc
+            _check_cancelled(cancelled)
+            return _save_result(output_dir, stem, destination.read_bytes(), kind)
 
     def read_source(path, completed):
         if not workflow['ocr_language']:
@@ -106,7 +127,19 @@ def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None,
                 progress(completed, len(sources), f'{path.name} — {message}')
             return not (cancelled and cancelled())
 
-        data, _ = run_ocr(path.read_bytes(), language=workflow['ocr_language'],
+        source_data = path.read_bytes()
+        if rotate_first:
+            rotated = PdfWriter()
+            try:
+                for page in PdfReader(BytesIO(source_data)).pages:
+                    _check_cancelled(cancelled)
+                    rotated.add_page(page).rotate(workflow['rotation'])
+                stream = BytesIO()
+                rotated.write(stream)
+                source_data = stream.getvalue()
+            finally:
+                rotated.close()
+        data, _ = run_ocr(source_data, language=workflow['ocr_language'],
                           engine=ocr_engine, progress=report_ocr)
         return PdfReader(BytesIO(data))
 
@@ -114,18 +147,18 @@ def execute_workflow(paths, output_dir, workflow, progress=None, cancelled=None,
         combined=PdfWriter();number=1
         for index,path in enumerate(sources,1):
             _check_cancelled(cancelled)
-            part,number=_process(read_source(path,index-1),workflow,number,cancelled)
+            part,number=_process(read_source(path,index-1),page_workflow,number,cancelled)
             for page in part.pages:combined.add_page(page)
             if progress:progress(index,len(sources),path.name)
         stem = _safe_name(Path(workflow['name'].replace('/', '_').replace('\\', '_') + '.pdf'))
         stream=BytesIO();combined.write(stream);combined.close()
         _check_cancelled(cancelled)
-        outputs.append(_save_result(output_dir, stem, stream.getvalue()))
+        outputs.append(save_result(stem, stream.getvalue()))
     else:
         for index,path in enumerate(sources,1):
             _check_cancelled(cancelled)
-            writer,_=_process(read_source(path,index-1),workflow,1,cancelled);stream=BytesIO();writer.write(stream);writer.close()
+            writer,_=_process(read_source(path,index-1),page_workflow,1,cancelled);stream=BytesIO();writer.write(stream);writer.close()
             _check_cancelled(cancelled)
-            outputs.append(_save_result(output_dir, _safe_name(path)+'-processed', stream.getvalue()))
+            outputs.append(save_result(_safe_name(path)+'-processed', stream.getvalue()))
             if progress:progress(index,len(sources),path.name)
     return outputs

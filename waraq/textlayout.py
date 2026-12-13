@@ -29,6 +29,31 @@ def display_rect(page,bounds):
     return l,t,max(p[0] for p in coordinates)-l,max(p[1] for p in coordinates)-t
 
 
+def text_object_at(data,page_index,x,y,password=''):
+    """Resolve one text object near a click without mapping every page glyph."""
+    with pdfium.PdfDocument(data,password=password or None) as document:
+        page=document[page_index]
+        try:
+            width,height=page.get_size();px,py=ctypes.c_double(),ctypes.c_double()
+            if not raw.FPDF_DeviceToPage(page,0,0,round(width*20),round(height*20),0,
+                                         round(x*20),round(y*20),ctypes.byref(px),ctypes.byref(py)):
+                raise ValueError('تعذر تحديد موضع النص.')
+            textpage=page.get_textpage()
+            try:
+                char_index=textpage.get_index(px.value,py.value,5,5)
+                if char_index is None:return None
+                target=textpage.get_textobj(char_index)
+                if target is None:return None
+                pointer=address(target.raw)
+                for index,obj in enumerate(page.get_objects(max_depth=1,textpage=textpage)):
+                    if address(obj.raw)==pointer:
+                        value=obj.extract().strip('\x00\r\n')
+                        return (index,value,display_rect(page,obj.get_bounds())) if value else None
+                return None
+            finally:textpage.close()
+        finally:page.close()
+
+
 def normal_text(text):
     return unicodedata.normalize('NFKC', text).replace('\u200e', '').replace('\u200f', '')
 
@@ -39,22 +64,37 @@ class Glyph:
     text: str
     rect: tuple
     object_index: int | None
+    baseline: float | None = None
 
 
-def character_map(data, page_index=0):
-    with pdfium.PdfDocument(data) as document:
-        page = document[page_index]
+def character_map(data, page_index=0, *, max_chars=None, page=None):
+    from contextlib import nullcontext
+
+    context = nullcontext(data) if isinstance(data, pdfium.PdfDocument) else pdfium.PdfDocument(data)
+    with context as document:
+        owns_page = page is None
+        if owns_page:
+            page = document[page_index]
         try:
             width, height = page.get_size()
             roots = {address(obj.raw): i for i, obj in enumerate(page.get_objects(max_depth=1))}
             textpage = page.get_textpage()
             try:
                 result = []
-                for index in range(textpage.count_chars()):
+                count = textpage.count_chars()
+                if max_chars is not None:
+                    count = min(count, max_chars)
+                for index in range(count):
                     code = raw.FPDFText_GetUnicode(textpage, index)
                     text = chr(code) if 0 < code <= 0x10ffff else ''
                     l, b, r, t = textpage.get_charbox(index)
                     obj = textpage.get_textobj(index)
+                    baseline=None
+                    if obj is not None:
+                        matrix=obj.get_matrix();bx,by=ctypes.c_int(),ctypes.c_int()
+                        if raw.FPDF_PageToDevice(page,0,0,round(width*20),round(height*20),0,
+                                                 matrix.e,matrix.f,ctypes.byref(bx),ctypes.byref(by)):
+                            baseline=by.value/20
                     coordinates = []
                     for x, y in ((l,b), (r,t)):
                         dx, dy = ctypes.c_int(), ctypes.c_int()
@@ -64,12 +104,13 @@ def character_map(data, page_index=0):
                     left = min(p[0] for p in coordinates); top = min(p[1] for p in coordinates)
                     right = max(p[0] for p in coordinates); bottom = max(p[1] for p in coordinates)
                     result.append(Glyph(index, text, (left, top, max(.1, right-left), max(.1, bottom-top)),
-                        roots.get(address(obj.raw)) if obj is not None else None))
+                        roots.get(address(obj.raw)) if obj is not None else None,baseline))
                 return width, height, result
             finally:
                 textpage.close()
         finally:
-            page.close()
+            if owns_page:
+                page.close()
 
 
 def union_rect(rects):
@@ -87,9 +128,9 @@ def group_text(data, entries, mode='paragraph'):
     # Cluster baselines conservatively, then split large horizontal gaps so
     # independent columns/labels do not become one paragraph.
     lines = []
-    for glyph in sorted(valid, key=lambda g: (g.rect[1]+g.rect[3]/2, g.rect[0])):
-        center = glyph.rect[1]+glyph.rect[3]/2
-        candidates = [line for line in lines if abs(line['center']-center) <= max(2, glyph.rect[3]*.45)]
+    for glyph in sorted(valid, key=lambda g: (g.baseline if g.baseline is not None else g.rect[1]+g.rect[3]/2, g.rect[0])):
+        center = glyph.baseline if glyph.baseline is not None else glyph.rect[1]+glyph.rect[3]/2
+        candidates = [line for line in lines if abs(line['center']-center) <= max(2, glyph.rect[3]*.3)]
         if candidates:
             line = min(candidates, key=lambda l: abs(l['center']-center))
             line['glyphs'].append(glyph)
@@ -144,7 +185,8 @@ def group_text(data, entries, mode='paragraph'):
                 # Separate PDF text objects often omit an explicit newline.
                 # Preserve visual line structure from glyph baselines so a
                 # multi-line paragraph reflows as a paragraph, not one line.
-                vertical=abs((glyph.rect[1]+glyph.rect[3]/2)-(previous.rect[1]+previous.rect[3]/2))
+                vertical=abs((glyph.baseline if glyph.baseline is not None else glyph.rect[1]+glyph.rect[3]/2)-
+                             (previous.baseline if previous.baseline is not None else previous.rect[1]+previous.rect[3]/2))
                 if vertical>max(glyph.rect[3],previous.rect[3])*.55:pieces.append('\n')
                 elif whites:pieces.append('\n' if '\n' in whites or '\r' in whites else ' ')
             pieces.append(glyph.text)

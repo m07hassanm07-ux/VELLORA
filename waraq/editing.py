@@ -8,15 +8,24 @@ from dataclasses import dataclass
 from io import BytesIO
 import math
 import ctypes
+import gc
+from itertools import islice
+import re
+import tempfile
+from pathlib import Path
+from PIL import ImageChops
+import pikepdf
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 from pypdf import PdfReader, PdfWriter, Transformation
+from pypdf._cmap import _parse_to_unicode
 from pypdf.generic import NameObject, NumberObject, RectangleObject
+from pypdf.generic import DecodedStreamObject, DictionaryObject
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QMarginsF, QPointF, QRectF, QSizeF, Qt
 from PySide6.QtGui import QAbstractTextDocumentLayout, QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPalette, QPdfWriter, QPen, QTextDocument, QTextOption
 
-from .rendering import ensure_font_support
+from .rendering import ensure_font_support, text_font
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,17 @@ class EditableObject:
     alignment: str = 'left'
     indices: tuple = ()
     chars: tuple = ()
+
+
+def _display_object_bounds(page,bounds):
+    width,height=page.get_size();points=[]
+    for x,y in ((bounds[0],bounds[1]),(bounds[2],bounds[3])):
+        dx,dy=ctypes.c_int(),ctypes.c_int()
+        if not raw.FPDF_PageToDevice(page,0,0,round(width*20),round(height*20),0,x,y,
+                                     ctypes.byref(dx),ctypes.byref(dy)):
+            raise ValueError('تعذر فحص موضع العنصر.')
+        points.append((dx.value/20,dy.value/20))
+    return min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points)
 
 
 def prepare_page(data: bytes) -> bytes:
@@ -72,6 +92,13 @@ def inspect_page(data: bytes, *, ocr_only=False) -> tuple[float, float, list[Edi
             width, height = page.get_size()
             textpage = page.get_textpage()
             try:
+                unicode_by_object={}
+                for char_index in range(textpage.count_chars()):
+                    code=raw.FPDFText_GetUnicode(textpage,char_index)
+                    owner=textpage.get_textobj(char_index)
+                    if owner is not None and 0<code<=0x10ffff:
+                        pointer=ctypes.cast(owner.raw,ctypes.c_void_p).value
+                        unicode_by_object.setdefault(pointer,[]).append(chr(code))
                 result = []
                 for index, obj in enumerate(page.get_objects(max_depth=1, textpage=textpage)):
                     if obj.type not in (raw.FPDF_PAGEOBJ_TEXT, raw.FPDF_PAGEOBJ_IMAGE):
@@ -87,6 +114,9 @@ def inspect_page(data: bytes, *, ocr_only=False) -> tuple[float, float, list[Edi
                     if obj.type == raw.FPDF_PAGEOBJ_TEXT:
                         try:
                             text = obj.extract().strip('\x00\r\n')
+                            if '\ufffd' in text or not text:
+                                pointer=ctypes.cast(obj.raw,ctypes.c_void_p).value
+                                text=''.join(unicode_by_object.get(pointer,())).strip('\x00\r\n') or text
                             size = obj.get_font_size()
                             font = obj.get_font()
                             base = font.get_base_name().split('+')[-1]
@@ -104,6 +134,134 @@ def inspect_page(data: bytes, *, ocr_only=False) -> tuple[float, float, list[Edi
                 textpage.close()
         finally:
             page.close()
+
+
+def _edit_original_text_stream(data: bytes, page_index: int, original_text: str, replacement: str,
+                               font_name: str, password: str = '') -> bytes | None:
+    """Replace a unique encoded Tj token while retaining all drawing commands."""
+    old=original_text.strip()
+    if not old or not replacement.strip():return None
+    with tempfile.TemporaryDirectory(prefix='vellora-edit-') as directory:
+        folder=Path(directory);input_path=folder/'input.pdf';output_path=folder/'edited.pdf'
+        input_path.write_bytes(data)
+        with pikepdf.Pdf.open(input_path,password=password) as pdf:
+            page=pdf.pages[page_index]
+            fonts=page.Resources.get('/Font')
+            if fonts is None:return None
+            candidates=[]
+            for resource in fonts.values():
+                base=str(resource.get('/BaseFont','')).lstrip('/').split('+')[-1]
+                if base!=font_name or '/ToUnicode' not in resource:continue
+                cmap_stream=DecodedStreamObject();cmap_stream.set_data(resource.ToUnicode.read_bytes())
+                cmap_holder=DictionaryObject({NameObject('/ToUnicode'):cmap_stream})
+                mapping,_=_parse_to_unicode(cmap_holder)
+                unit=mapping.get(-1,2)
+                inverse={value:key for key,value in mapping.items() if isinstance(key,str) and len(value)==1}
+                if any(char not in inverse for char in old+replacement):continue
+                def token(value):
+                    codes=b''.join(ord(inverse[char]).to_bytes(unit,'big') for char in value)
+                    return b'<'+codes.hex().upper().encode('ascii')+b'>'
+                candidates.append((token(old),token(replacement)))
+            if not candidates:return None
+            contents=page.Contents
+            streams=list(contents) if isinstance(contents,pikepdf.Array) else [contents]
+            matches=[]
+            for stream in streams:
+                plain=stream.read_bytes()
+                for old_token,new_token in candidates:
+                    for needle in {old_token,old_token.lower()}:
+                        for match in re.finditer(re.escape(needle)+rb'\s*Tj\b',plain):
+                            matches.append((stream,plain,match.start(),needle,new_token))
+            if len(matches)!=1:return None
+            stream,plain,position,needle,new_token=matches[0]
+            stream.write(plain[:position]+new_token+plain[position+len(needle):])
+            del matches,plain,streams,candidates
+            pdf.save(output_path,preserve_pdfa=False,encryption=pdf.is_encrypted)
+        gc.collect()
+        return output_path.read_bytes()
+
+
+def edit_text_object_direct(data: bytes, page_index: int, object_index: int, text: str,
+                            password: str = '') -> bytes:
+    """Change one PDF text object without rebuilding all page content streams.
+
+    PDFium keeps its font and position. A round-trip text check rejects subset
+    fonts that cannot encode the new characters instead of saving gibberish.
+    """
+    if not text or '\x00' in text:
+        raise ValueError('اكتب نصًا صالحًا لتعديل العنصر.')
+    with pdfium.PdfDocument(data,password=password or None) as document:
+        if not 0 <= page_index < len(document):
+            raise ValueError('رقم الصفحة غير صالح.')
+        page=document[page_index]
+        try:
+            if object_index<0:
+                raise ValueError('حدد عنصر نص أصليًا قابلًا للتحرير.')
+            textpage=page.get_textpage()
+            try:
+                original=next(islice(page.get_objects(max_depth=1,textpage=textpage),object_index,object_index+1),None)
+                if original is None or original.type != raw.FPDF_PAGEOBJ_TEXT:
+                    raise ValueError('حدد عنصر نص أصليًا قابلًا للتحرير.')
+                current_text=original.extract()
+            finally:textpage.close()
+            if '\ufffd' in current_text:
+                raise ValueError('الخط الأصلي لا يوفر خريطة حروف سليمة؛ لا يمكن تعديل النص بأمان. جرّب OCR أو استبدال الخط.')
+            if any('\u0600'<=char<='\u08ff' or '\ufb50'<=char<='\ufeff' for char in current_text+text):
+                raise ValueError('تعديل العربية في هذا العنصر يحتاج تشكيل الحروف الأصلي؛ لم يُطبّق التعديل لحماية النص.')
+            font_name=original.get_font().get_base_name().split('+')[-1]
+            old_bounds=original.get_bounds()
+            old_display=_display_object_bounds(page,old_bounds)
+            width,height=page.get_size()
+            check_scale=min(.8,(1_500_000/max(width*height,1))**.5)
+            before=page.render(scale=check_scale).to_pil().convert('RGB')
+        finally:page.close()
+    changed=_edit_original_text_stream(data,page_index,current_text,text,font_name,password)
+    new_bounds=None
+    if changed is None:
+        with pdfium.PdfDocument(data,password=password or None) as document:
+            page=document[page_index]
+            try:
+                original=next(islice(page.get_objects(max_depth=1),object_index,object_index+1),None)
+                if original is None or original.type!=raw.FPDF_PAGEOBJ_TEXT:
+                    raise ValueError('تعذر العثور على النص للتعديل.')
+                encoded=text.encode('utf-16-le')+b'\x00\x00'
+                units=(ctypes.c_ushort*(len(encoded)//2)).from_buffer_copy(encoded)
+                if not raw.FPDFText_SetText(original,units):
+                    raise ValueError('الخط الأصلي لا يدعم النص الجديد.')
+                new_bounds=original.get_bounds()
+                page.gen_content()
+                output=BytesIO();document.save(output)
+                changed=output.getvalue()
+            finally:page.close()
+    with pdfium.PdfDocument(changed,password=password or None) as verification:
+        check=verification[page_index]
+        try:
+            if new_bounds is None:
+                edited=next(islice(check.get_objects(max_depth=1),object_index,object_index+1),None)
+                if edited is None:raise ValueError('تعذر التحقق من موضع النص المعدل.')
+                new_bounds=edited.get_bounds()
+            new_display=_display_object_bounds(check,new_bounds)
+            after=check.render(scale=check_scale).to_pil().convert('RGB')
+            if before.size != after.size:
+                raise ValueError('تغيرت أبعاد الرسم بعد التعديل؛ لم يُطبّق التعديل.')
+            # Compare in the visible page orientation, including rotated pages.
+            l=min(old_display[0],new_display[0]);r=max(old_display[2],new_display[2])
+            t=min(old_display[1],new_display[1]);b=max(old_display[3],new_display[3])
+            inset=15
+            mask=(max(0,int((l-inset)*check_scale)),max(0,int((t-inset)*check_scale)),
+                  min(before.width,int((r+inset)*check_scale)+1),min(before.height,int((b+inset)*check_scale)+1))
+            difference=ImageChops.difference(before,after)
+            if mask[2]>mask[0] and mask[3]>mask[1]:
+                difference.paste((0,0,0),mask)
+            if difference.getbbox():
+                raise ValueError('تغيرت عناصر خارج النص في الرسم؛ أُلغي التعديل لحماية المستند.')
+            textpage=check.get_textpage()
+            try:
+                if text not in textpage.get_text_range():
+                    raise ValueError('الخط الأصلي لا يحفظ هذه الحروف صحيحة؛ اختر خطًا بديلًا.')
+            finally:textpage.close()
+        finally:check.close()
+    return changed
 
 
 def _distinguish_embedded_fonts(data: bytes) -> bytes:
@@ -267,7 +425,7 @@ def _translate_objects(data: bytes, indexes, down: float) -> bytes:
         return data
     if not math.isfinite(down):
         raise ValueError('قيمة تحريك المحتوى غير صالحة.')
-    with pdfium.PdfDocument(data) as document:
+    with pdfium.PdfDocument(_distinguish_embedded_fonts(data)) as document:
         page = document[0]
         try:
             objects = list(page.get_objects(max_depth=1))
@@ -300,7 +458,7 @@ def transform_objects(data: bytes, indexes, source_rect, target_rect) -> bytes:
         raise ValueError('تعذر تحريك العنصر المحدد.')
     if min(sw, sh, tw, th) <= 0:
         raise ValueError('يجب أن يظل حجم العنصر أكبر من الصفر.')
-    with pdfium.PdfDocument(data) as document:
+    with pdfium.PdfDocument(_distinguish_embedded_fonts(data)) as document:
         page = document[0]
         try:
             width, height = page.get_size()
@@ -329,7 +487,7 @@ def reorder_objects(data: bytes, indexes, front=True) -> bytes:
     """Move selected top-level objects to the front or back of page paint order."""
     selected=set(indexes)
     if not selected:return data
-    with pdfium.PdfDocument(data) as document:
+    with pdfium.PdfDocument(_distinguish_embedded_fonts(data)) as document:
         page=document[0]
         try:
             objects=list(page.get_objects(max_depth=1))
@@ -347,7 +505,7 @@ def rotate_objects(data: bytes, indexes, rect, degrees=90) -> bytes:
     """Rotate selected top-level objects around the selection centre."""
     indexes=sorted(set(indexes));x,y,w,h=map(float,rect);degrees=int(degrees)%360
     if not indexes or degrees not in (90,180,270):raise ValueError('قيمة تدوير العنصر غير صالحة.')
-    with pdfium.PdfDocument(data) as document:
+    with pdfium.PdfDocument(_distinguish_embedded_fonts(data)) as document:
         page=document[0]
         try:
             width,height=page.get_size();cx=x+w/2;cy=height-(y+h/2)
@@ -393,7 +551,7 @@ def _layer(width, height, rect, *, text=None, image=None, size=16, family='Segoe
         metrics.setDotsPerMeterX(round(72/.0254)); metrics.setDotsPerMeterY(round(72/.0254))
         layout.documentLayout().setPaintDevice(metrics)
         layout.setDocumentMargin(0)
-        font = QFont(family); font.setPointSizeF(size); font.setBold(bold)
+        font = text_font(family, size, bold)
         layout.setDefaultFont(font)
         layout.setDefaultTextOption(configure_paragraph_option(layout.defaultTextOption(), alignment))
         # Plain text only: PDF text is never interpreted as rich HTML.

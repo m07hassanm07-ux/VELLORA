@@ -8,6 +8,8 @@ from xml.etree import ElementTree
 
 def parse_report(xml):
     root = ElementTree.fromstring(xml)
+    for element in root.iter():
+        element.tag = element.tag.rsplit('}', 1)[-1]
     reports = root.findall('./jobs/job/validationReport')
     if len(reports) != 1 or reports[0].get('isCompliant') not in ('true', 'false'):
         raise ValueError('لم يُرجع veraPDF نتيجة تحقق صالحة لملف واحد.')
@@ -17,7 +19,11 @@ def parse_report(xml):
         if rule.get('status') == 'failed':
             clause = rule.get('clause', '')
             description = rule.findtext('description') or rule.findtext('test') or ''
-            failures.append(f'{clause} — {description.strip()}')
+            location = rule.findtext('./check/context', '').strip()
+            details = ' — '.join(part for part in (clause, description.strip(), location) if part)
+            failures.append(details or 'قاعدة PDF/UA لم تجتز الفحص.')
+    if report.get('isCompliant') == 'false' and not failures:
+        failures.append('لم يجتز الملف الفحص. التقرير لا يتضمن تفاصيل القواعد التي فشلت.')
     return report.get('isCompliant') == 'true', failures
 
 

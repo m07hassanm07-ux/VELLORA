@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vellora-pdf"
-version = "2.25.0"
+version = "2.34.0"
 description = "VELLORA: an independent, local-first professional PDF desktop studio"
 requires-python = ">=3.11"
 license = "MIT"
@@ -12,6 +12,7 @@ dependencies = [
   "PySide6-Essentials==6.10.3",
   "pypdf[crypto]==6.10.0",
   "pypdfium2==5.14.0",
+  "pikepdf==10.18.4",
   "Pillow==12.3.0",
   "pywin32==311; sys_platform == 'win32'",
   "pyHanko==0.38.0",

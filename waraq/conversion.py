@@ -126,9 +126,12 @@ def office_page_layouts(data: bytes) -> list[dict]:
     return layouts
 
 
-def spatial_table(entries) -> list[list[str]]:
+def spatial_table(entries, *, rtl=False) -> list[list[str]]:
     """Convert positioned text objects into stable spreadsheet rows/columns."""
     def value(entry,name):return entry[name] if isinstance(entry,dict) else getattr(entry,name)
+    def column_edge(entry):
+        x, _, width, _ = value(entry, 'rect')
+        return x + width if rtl else x
     texts=[entry for entry in entries if value(entry,'kind')=='text' and value(entry,'text').strip()]
     if not texts:return []
     lines=[]
@@ -142,16 +145,16 @@ def spatial_table(entries) -> list[list[str]]:
     anchors=[]
     for line in lines:
         for entry in sorted(line['items'],key=lambda item:value(item,'rect')[0]):
-            x=value(entry,'rect')[0];tolerance=max(12,float(value(entry,'size'))*2)
+            x=column_edge(entry);tolerance=max(12,float(value(entry,'size'))*2)
             matches=[(index,anchor) for index,anchor in enumerate(anchors) if abs(anchor-x)<=tolerance]
             if matches:
                 index,_=min(matches,key=lambda pair:abs(pair[1]-x));anchors[index]=(anchors[index]+x)/2
             else:anchors.append(x)
-    anchors.sort();rows=[]
+    anchors.sort(reverse=rtl);rows=[]
     for line in sorted(lines,key=lambda item:item['center']):
         cells=['']*len(anchors)
-        for entry in sorted(line['items'],key=lambda item:value(item,'rect')[0]):
-            rect=value(entry,'rect');column=min(range(len(anchors)),key=lambda index:abs(anchors[index]-rect[0]))
+        for entry in sorted(line['items'],key=column_edge,reverse=rtl):
+            column=min(range(len(anchors)),key=lambda index:abs(anchors[index]-column_edge(entry)))
             text=value(entry,'text').strip();cells[column]=(cells[column]+' '+text).strip()
         while cells and not cells[-1]:cells.pop()
         rows.append(cells or [''])
@@ -197,8 +200,13 @@ def export_pdf_office(data: bytes, destination: str | Path, kind: str,
             folder=Path(directory);source=folder/'input.pdf';source.write_bytes(data);error=folder/'error.txt'
             command=[sys.executable] if getattr(sys,'frozen',False) else [sys.executable,str(Path(__file__).resolve().parents[1]/'run.py')]
             try:run_process(command+['--export-office',str(source),str(temporary),kind,str(error)],folder,progress,timeout=300)
+            except ConversionCancelled:
+                raise
             except ConversionError as exc:
                 if error.is_file():raise ConversionError(error.read_text(encoding='utf-8')) from exc
+                stage = error.with_suffix('.stage')
+                if stage.is_file():
+                    raise ConversionError(f'{exc}\nآخر مرحلة في Office: {stage.read_text(encoding="utf-8")}') from exc
                 raise
         if not temporary.is_file() or temporary.stat().st_size<100:
             raise ConversionError('لم يُنشئ Office ملف التصدير المتوقع.')
@@ -368,8 +376,12 @@ def office_export_worker(source: str, destination: str, kind: str, error_path: s
         from win32com.client import DispatchEx
         pythoncom.CoInitialize();source=str(Path(source).resolve());destination=str(Path(destination).resolve())
         if kind=='docx':
+            stage = Path(error_path).with_suffix('.stage')
+            stage.write_text('بدء Microsoft Word', encoding='utf-8')
             app=DispatchEx('Word.Application');app.Visible=False;app.DisplayAlerts=0;app.AutomationSecurity=3
+            stage.write_text('فتح PDF وتحويله داخل Word', encoding='utf-8')
             document=app.Documents.Open(source,ConfirmConversions=False,ReadOnly=True,AddToRecentFiles=False,Visible=False)
+            stage.write_text('حفظ ملف DOCX', encoding='utf-8')
             document.SaveAs2(destination,FileFormat=16);document.Close(False);document=None
         elif kind=='xlsx':
             app=DispatchEx('Excel.Application');app.Visible=False;app.DisplayAlerts=False;app.AutomationSecurity=3
@@ -379,16 +391,20 @@ def office_export_worker(source: str, destination: str, kind: str, error_path: s
                 images=export_page_images(pdf_data,directory,dpi=110,prefix='page')
                 for page_index,layout in enumerate(layouts):
                     sheet=document.Worksheets(1) if page_index==0 else document.Worksheets.Add(After=document.Worksheets(document.Worksheets.Count))
-                    sheet.Name=('صفحة '+str(page_index+1))[:31];rows=spatial_table(layout['entries']);max_columns=max((len(row) for row in rows),default=1)
+                    sheet.Name = f'صفحة {page_index + 1}'
+                    joined = ' '.join(entry['text'] for entry in layout['entries'] if entry['kind'] == 'text')
+                    from unicodedata import bidirectional
+                    directions = [bidirectional(character) for character in joined]
+                    rtl = sum(direction in ('R', 'AL') for direction in directions) > directions.count('L')
+                    sheet.DisplayRightToLeft = rtl
+                    rows = spatial_table(layout['entries'], rtl=rtl)
+                    max_columns = max((len(row) for row in rows), default=1)
                     for row_index,row in enumerate(rows,1):
                         for column_index,value in enumerate(row,1):
                             cell=sheet.Cells(row_index,column_index);cell.NumberFormat='@';cell.Value=value
                     sheet.Cells.WrapText=True;sheet.Cells.VerticalAlignment=-4160;sheet.Columns.AutoFit();sheet.Rows.AutoFit()
                     for column in range(1,max_columns+1):
                         if sheet.Columns(column).ColumnWidth>60:sheet.Columns(column).ColumnWidth=60
-                    joined=' '.join(value for row in rows for value in row)
-                    if sum('\u0600'<=char<='\u06ff' for char in joined)>sum(char.isascii() and char.isalpha() for char in joined):
-                        sheet.DisplayRightToLeft=True
                     if page_index<len(images):
                         with Image.open(images[page_index]) as picture:
                             preview_width=360;preview_height=preview_width*picture.height/picture.width

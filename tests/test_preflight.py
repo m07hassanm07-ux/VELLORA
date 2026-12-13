@@ -132,6 +132,8 @@ class PreflightTests(unittest.TestCase):
           <rule clause="7.1" status="failed"><description>Missing tag</description></rule>
           </details></validationReport></job></jobs></report>"""
         self.assertEqual(parse_report(xml), (False, ['7.1 — Missing tag']))
+        namespaced = xml.replace(b'<report>', b'<report xmlns="urn:verapdf">')
+        self.assertEqual(parse_report(namespaced), (False, ['7.1 — Missing tag']))
         with self.assertRaises(ValueError):
             parse_report(b'<report/>')
 

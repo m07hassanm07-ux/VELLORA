@@ -120,6 +120,8 @@ class Document:
         self._undo: list[tuple[list[PageRef], dict[str, str]]] = []
         self._redo: list[tuple[list[PageRef], dict[str, str]]] = []
         self._saved = self.fingerprint()
+        self._raw_source_id: str | None = None
+        self._raw_source_fingerprint: tuple | None = None
 
     def fingerprint(self) -> tuple:
         return tuple(self.pages), tuple(sorted(self.metadata.items()))
@@ -187,6 +189,8 @@ class Document:
                 value = (reader.metadata or {}).get(key)
                 if value is not None:
                     self.metadata[key] = str(value)
+            self._raw_source_id=source_id
+            self._raw_source_fingerprint=self.fingerprint()
         return source_id
 
     def rotate(self, indexes: list[int], degrees: int) -> None:
@@ -232,6 +236,27 @@ class Document:
         sid=uuid.uuid4().hex; source=Source(name,data,reader,password)
         pages=[PageRef(sid,i,uid=p.uid,bookmark=p.bookmark) for i,p in enumerate(self.pages)]
         self.checkpoint(); self.sources[sid]=source; self.pages=pages
+
+    def replace_full_source(self, data: bytes, name: str, password: str = '') -> None:
+        """Replace an edited complete PDF without rewriting its content streams."""
+        reader=PdfReader(BytesIO(data),strict=False)
+        if reader.is_encrypted and not reader.decrypt(password):
+            raise ValueError('تعذر فتح النسخة المعدّلة بكلمة المرور الأصلية.')
+        if len(reader.pages)!=len(self.pages):
+            raise ValueError('تغير عدد الصفحات بعد التعديل؛ لم يُطبّق التعديل.')
+        sid=uuid.uuid4().hex
+        pages=[PageRef(sid,index,uid=reference.uid,bookmark=reference.bookmark)
+               for index,reference in enumerate(self.pages)]
+        self.checkpoint();self.sources[sid]=Source(name,data,reader,password);self.pages=pages
+        self._raw_source_id=sid;self._raw_source_fingerprint=self.fingerprint()
+
+    def raw_source_bytes(self) -> bytes | None:
+        sid=self._raw_source_id
+        if (sid is None or self._raw_source_fingerprint!=self.fingerprint() or
+            sid not in self.sources or len(self.pages)!=len(self.sources[sid].reader.pages) or
+            any(p.source!=sid or p.index!=i or p.rotation or p.overlays for i,p in enumerate(self.pages))):
+            return None
+        return self.sources[sid].data
 
     def remove(self, indexes: list[int]) -> None:
         if len(set(indexes)) >= len(self.pages):
@@ -284,6 +309,12 @@ class Document:
         indexes = list(range(len(self.pages))) if indexes is None else indexes
         if not indexes:
             raise ValueError("لا توجد صفحات للحفظ.")
+        if (indexes==list(range(len(self.pages))) and not password and not owner_password and
+            permissions is None and preview_context is None):
+            original=self.raw_source_bytes()
+            if original is not None and not self.sources[self._raw_source_id].reader.is_encrypted:
+                if progress:progress(len(indexes),len(indexes),'المستند جاهز دون إعادة بناء الصفحات.')
+                return original
         writer = PdfWriter()
         export_readers: dict[str, PdfReader] = {}
         selected_source_ids = {self.pages[i].source for i in indexes}

@@ -10,7 +10,7 @@ import logging
 import os
 import json
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QItemSelectionModel, QRect, QSettings, QEvent, QPointF
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QItemSelectionModel, QRect, QSettings, QEvent, QPointF, QPoint, QRectF
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap, QPen, QPageLayout
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QAbstractPrintDialog
 from PySide6.QtWidgets import (
@@ -36,7 +36,7 @@ from .merge_dialog import MergeDialog
 from .conversion import (acquire_wia_image, convert_file, image_bytes_to_pdf,
                          web_to_pdf, export_pdf_office, SUPPORTED_TYPES, ConversionCancelled)
 from .editor_dialog import PageEditorDialog
-from .editing import edit_page
+from .editing import edit_page, edit_text_object_direct
 from .templates import encode_template, decode_template, builtin_template
 from .professional import (add_attachment, attachment_bytes, list_attachments, remove_attachment,
                            add_form_field, export_page_images, extract_text, fill_form_fields,
@@ -45,16 +45,17 @@ from .preflight import preflight_pdf, sanitize_pdf, repair_accessibility_basics
 from .accessibility_dialog import open_accessibility_review
 from .form_detection import suggest_text_fields
 from .reading import PageImage, SearchDock, OcrDialog, ReviewDock
-from .textlayout import Glyph, character_map, find_matches, normal_text, select_region
+from .textlayout import Glyph, character_map, find_matches, normal_text, select_region, text_object_at
 from .ocr import find_tesseract, run_ocr, JobCancelled
 from .projects import snapshot, restore, encode_snapshot, decode_snapshot, RecoveryStore, LOCKED
 from .signature_store import SignatureStore
 from .tasks import TaskThread,run_task,process_job
 from .render_service import ProcessRenderer
+from .engineering import calibrated_scale, distance, area
 from .compare import compare_pdfs
 from .signatures import sign_pkcs12,validate_signatures
 from .signing_dialog import SigningRequestsDialog, sign_incoming_request
-from .shortcuts import validate_shortcut_map
+from .shortcuts import portable_shortcut, validate_shortcut_map
 from .batch_workflows import load_workflows, save_workflows, execute_workflow
 
 
@@ -224,11 +225,17 @@ class PageList(QListWidget):
 class PreviewArea(QScrollArea):
     resized = Signal()
     page_requested = Signal(int)
+    zoom_requested = Signal(float)
 
     def wheelEvent(self, event):
         """Continue through a document when the current page boundary is reached."""
         bar = self.verticalScrollBar()
         delta = event.angleDelta().y()
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if delta:
+                self.zoom_requested.emit(1.25 ** (delta / 120))
+            event.accept()
+            return
         if delta < 0 and bar.value() >= bar.maximum():
             self.page_requested.emit(1); event.accept(); return
         if delta > 0 and bar.value() <= bar.minimum():
@@ -649,6 +656,8 @@ class MainWindow(QMainWindow):
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.timeout.connect(self.render_current)
+        self.detail_timer=QTimer(self);self.detail_timer.setSingleShot(True)
+        self.detail_timer.timeout.connect(self.render_visible_detail)
         self.thumb_timer = QTimer(self)
         self.thumb_timer.setInterval(20)
         self.thumb_timer.timeout.connect(self.next_thumbnail)
@@ -885,13 +894,13 @@ class MainWindow(QMainWindow):
         self.view_mode_combo=QComboBox();self.view_mode_combo.addItem('صفحة واحدة','single');self.view_mode_combo.addItem('تمرير متصل','continuous');self.view_mode_combo.addItem('صفحتان متقابلتان','facing')
         self.view_mode_combo.setToolTip('طريقة عرض صفحات المستند');self.view_mode_combo.currentIndexChanged.connect(self.change_view_mode);bar_layout.addWidget(self.view_mode_combo)
         self.view_mode_combo.setFixedHeight(26)
-        zoom_out=self.button("−", lambda: self.change_zoom(0.8));zoom_out.setFixedSize(26,26)
+        zoom_out=self.zoom_button(False)
         zoom_out.setAccessibleName('تصغير');bar_layout.addWidget(zoom_out)
         self.zoom_label = QLabel("ملاءمة")
         self.zoom_label.setMinimumWidth(55)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bar_layout.addWidget(self.zoom_label)
-        zoom_in=self.button("+", lambda: self.change_zoom(1.25));zoom_in.setFixedSize(26,26)
+        zoom_in=self.zoom_button(True)
         zoom_in.setAccessibleName('تكبير');bar_layout.addWidget(zoom_in)
         bar_layout.addWidget(self.icon_button('fit','ملاءمة الصفحة كاملة · Ctrl+0',self.fit_page,light=True))
         bar_layout.addWidget(self.icon_button('search','بحث داخل المستند',self.open_search,light=True))
@@ -902,6 +911,9 @@ class MainWindow(QMainWindow):
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.resized.connect(lambda: self.preview_timer.start(140) if self.fit_mode else None)
         self.preview.page_requested.connect(self.scroll_to_adjacent_page)
+        self.preview.zoom_requested.connect(self.change_zoom)
+        self.preview.horizontalScrollBar().valueChanged.connect(lambda:self.detail_timer.start(90))
+        self.preview.verticalScrollBar().valueChanged.connect(lambda:self.detail_timer.start(90))
         self.preview_surface = QWidget(objectName="previewSurface")
         preview_layout = QVBoxLayout(self.preview_surface)
         preview_layout.setContentsMargins(12, 10, 12, 10)
@@ -915,6 +927,7 @@ class MainWindow(QMainWindow):
         self.preview.setWidget(self.preview_surface)
         self.viewer_stack.addWidget(self.preview)
         self.continuous_preview=PreviewArea();self.continuous_preview.setWidgetResizable(True);self.continuous_preview.setAlignment(Qt.AlignmentFlag.AlignHCenter|Qt.AlignmentFlag.AlignTop)
+        self.continuous_preview.zoom_requested.connect(self.change_zoom)
         self.continuous_surface=QWidget(objectName='previewSurface');self.continuous_layout=QGridLayout(self.continuous_surface);self.continuous_layout.setContentsMargins(30,26,30,26);self.continuous_layout.setHorizontalSpacing(22);self.continuous_layout.setVerticalSpacing(22)
         self.continuous_preview.setWidget(self.continuous_surface);self.continuous_preview.verticalScrollBar().valueChanged.connect(self.schedule_continuous_render);self.continuous_preview.resized.connect(self.rebuild_continuous_view)
         self.viewer_stack.addWidget(self.continuous_preview);layout.addWidget(self.viewer_stack,1)
@@ -941,6 +954,8 @@ class MainWindow(QMainWindow):
         self.floating_dock.setGeometry(x,y,size.width(),size.height());self.floating_dock.raise_()
 
     def eventFilter(self,source,event):
+        if source is getattr(self,'inline_text_input',None) and event.type()==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape:
+            self.close_inline_text_input();return True
         if hasattr(self,'viewer_stack') and source is self.viewer_stack and event.type() in (QEvent.Type.Resize,QEvent.Type.Show):
             QTimer.singleShot(0,self.position_floating_dock)
         return super().eventFilter(source,event)
@@ -959,7 +974,7 @@ class MainWindow(QMainWindow):
             (files, 'saveproject', 'حفظ مشروع للاستكمال…', 'Ctrl+Shift+S', self.save_project),
             (files, "add", "إضافة ملفات…", "Ctrl+Shift+O", self.add_dialog),
             (files, "merge", "دمج عدة ملفات…", "Ctrl+M", self.merge_dialog),
-            (files, "create", "إنشاء PDF من ملف…", "", self.create_pdf_dialog),
+            (files, "create", "إنشاء PDF…", "Ctrl+N", self.create_pdf_dialog),
             (files, "web", "إنشاء PDF من صفحة ويب…", "", self.import_web),
             (files, "save", "حفظ نسخة…", "Ctrl+S", self.save_document),
             (files, "favorite", "إضافة المستند الحالي إلى المفضلة", "Ctrl+Alt+M", self.toggle_current_favorite),
@@ -967,7 +982,7 @@ class MainWindow(QMainWindow):
             (files, "batchprint", "طباعة دفعية لملفات PDF…", "", self.print_batch),
             (files, "printpreview", "معاينة الطباعة…", "Ctrl+Shift+P", self.print_preview),
             (files, "extract", "استخراج صفحات…", "Ctrl+E", self.extract_pages),
-            (files, "blank", "إضافة صفحة فارغة", "Ctrl+N", self.add_blank),
+            (files, "blank", "إضافة صفحة فارغة", "Ctrl+Alt+N", self.add_blank),
             (files, "inserttemplate", "إدراج صفحة من قالب…", "Ctrl+Alt+T", self.insert_template),
             (files, "savetemplate", "حفظ الصفحة الحالية كقالب…", "", self.save_current_template),
             (files, "metadata", "خصائص المستند…", "", self.edit_metadata),
@@ -976,6 +991,7 @@ class MainWindow(QMainWindow):
             (edits, "redo", "إعادة", "Ctrl+Shift+Z", self.redo),
             (edits, "select", "تحديد الكل", "Ctrl+A", self.pages.selectAll),
             (edits, "editcontent", "تعديل محتوى الصفحة…", "Ctrl+Shift+E", self.edit_page_content),
+            (edits, "editselected", "تعديل النص المحدد على الورقة", "F2", self.edit_selected_text_inline),
             (edits, "copytext", "نسخ النص المحدد", "Ctrl+C", self.copy_selected_text),
             (edits, "copypage", "نسخ نص الصفحة", "Ctrl+Shift+C", self.copy_page_text),
             (edits, "search", "بحث داخل المستند…", "Ctrl+F", self.open_search),
@@ -984,11 +1000,18 @@ class MainWindow(QMainWindow):
             (edits, "cleartext", "إزالة النصوص المضافة من المحدد", "", self.clear_text),
             (view, "fit", "ملاءمة الصفحة كاملة", "Ctrl+0", self.fit_page),
             (view, "zoom", "الحجم الطبيعي", "Ctrl+1", self.actual_size),
+            (view, "zoom_in", "تكبير", "Ctrl+=", lambda: self.change_zoom(1.25)),
+            (view, "zoom_out", "تصغير", "Ctrl+-", lambda: self.change_zoom(.8)),
+            (view, "previous_page", "الصفحة السابقة", "Ctrl+PgUp", lambda: self.scroll_to_adjacent_page(-1)),
+            (view, "next_page", "الصفحة التالية", "Ctrl+PgDown", lambda: self.scroll_to_adjacent_page(1)),
             (view, "operations", "مركز العمليات…", "Ctrl+Alt+J", self.show_operation_center),
             (tools, 'ocr', 'التعرف على النص OCR…', '', self.ocr_document),
             (tools, 'batchworkflows', 'إجراءات دفعية محفوظة…', 'Ctrl+Alt+B', self.batch_workflows_dialog),
             (tools, 'forms', 'تعبئة حقول النموذج…', 'Ctrl+Alt+F', self.fill_pdf_form),
             (tools, 'detectforms', 'اقتراح حقول تعبئة للصفحة…', '', self.detect_form_fields),
+            (tools, 'measure', 'قياس مسافة على اللوحة…', '', self.begin_measure_distance),
+            (tools, 'measurearea', 'قياس مساحة مستطيلة…', '', self.begin_measure_area),
+            (tools, 'layers', 'طبقات اللوحة…', '', self.show_pdf_layers),
             (tools, 'createform', 'إنشاء حقل نموذج…', '', self.begin_create_form_field),
             (tools, 'signatures', 'فحص التوقيعات…', '', self.check_signatures),
             (tools, 'visualsignature', 'إضافة توقيع مرئي…', '', self.begin_visual_signature),
@@ -1034,8 +1057,15 @@ class MainWindow(QMainWindow):
         files.addSeparator();self.favorite_menu=files.addMenu('المفضلة');self.recent_menu=files.addMenu('الملفات الحديثة');self.refresh_favorite_menu();self.refresh_recent_menu()
 
     def apply_saved_shortcuts(self):
-        values={key:self.settings.value(f'shortcuts/{key}',default) if self.settings.contains(f'shortcuts/{key}') else default
-                for key,default in self.default_shortcuts.items()}
+        values = {}
+        used = set()
+        keys = sorted(self.default_shortcuts, key=lambda key: not self.settings.contains(f'shortcuts/{key}'))
+        for key in keys:
+            value = portable_shortcut(self.settings.value(f'shortcuts/{key}', self.default_shortcuts[key]))
+            identity = value.casefold()
+            values[key] = '' if identity in used else value
+            if identity:
+                used.add(identity)
         self.apply_shortcut_map(values,persist=False)
 
     def apply_shortcut_map(self,values,persist=False):
@@ -1401,6 +1431,7 @@ class MainWindow(QMainWindow):
         return indexes
 
     def refresh(self, current=0, selected_ids=None):
+        self.close_inline_text_input()
         self.reading_key = None; self.current_glyphs = []; self.clear_text_selection()
         self.pending_match = None; self.search_matches = []
         self.review_annotations=[];self.image_label.review_rects=[];self.image_label.tool='select'
@@ -1503,6 +1534,9 @@ class MainWindow(QMainWindow):
             pass
 
     def schedule_preview(self, *_):
+        if hasattr(self,'renderer'):
+            self.renderer.cancel_view()
+            self.renderer.cancel_tiles()
         if not self.rebuilding:
             if self.view_mode=='single':self.preview_timer.start(60)
             elif not self._continuous_sync:self.scroll_continuous_to_page(self.pages.currentRow())
@@ -1524,7 +1558,9 @@ class MainWindow(QMainWindow):
         columns=2 if self.view_mode=='facing' else 1
         available=max(260,self.continuous_preview.viewport().width()-90-(22 if columns==2 else 0));cell_width=available/columns
         for index,page in enumerate(self.document.pages):
-            width,height=self.display_size(page);scale=min(1.65,max(.12,(cell_width-30)/max(width,1)))
+            width,height=self.display_size(page)
+            scale=max(.05,(cell_width-30)/max(width,1)) if self.fit_mode else self.zoom*96/72
+            scale=min(scale, 4200/max(width,height,1), (6_000_000/max(width*height,1))**.5)
             label=ContinuousPageLabel(index);label.render_scale=scale;label.setFixedSize(round(width*scale),round(height*scale));label.setText(f'صفحة {index+1}\nجاري تجهيز المعاينة…')
             label.setToolTip(f'صفحة {index+1} — انقر لتحديد الصفحة');label.selected.connect(self.select_continuous_page)
             self.continuous_layout.addWidget(label,index//columns,index%columns,Qt.AlignmentFlag.AlignHCenter|Qt.AlignmentFlag.AlignTop);self.continuous_labels.append(label)
@@ -1570,6 +1606,7 @@ class MainWindow(QMainWindow):
         if index < 0 or index >= len(self.document.pages):
             return
         try:
+            self.renderer.cancel_tiles()
             page = self.document.pages[index]
             width,height=self.display_size(page)
             scale = self.zoom * 96 / 72
@@ -1577,31 +1614,80 @@ class MainWindow(QMainWindow):
                 viewport=self.preview.viewport()
                 scale = max(0.05, min((viewport.width()-26)/max(width,1), (viewport.height()-22)/max(height,1)))
                 self.zoom = scale * 72 / 96
-            # Cap render allocation while retaining document quality in saved files.
-            scale = min(scale, 2600 / max(width, height, 1))
+            logical_scale = min(scale, 4600 / max(width, height, 1))
+            density = self.preview.devicePixelRatioF()
+            scale = min(logical_scale * density, 5400 / max(width, height, 1),
+                        (9_000_000 / max(width * height, 1)) ** .5)
             key=(page,len(self.document.pages))
             if self.reading_key != key:
                 self.current_glyphs=[];self.clear_text_selection();self.image_label.clear();self.image_label.setText('جاري عرض الصفحة…')
             self._view_serial+=1;serial=self._view_serial
+            self.image_label.detail_tile=None
             def completed(meta,png):
                 if serial!=self._view_serial or index!=self.pages.currentRow() or index>=len(self.document.pages) or self.document.pages[index]!=page:return
                 if meta.get('error'):
                     self.image_label.setText('تعذر عرض الصفحة');self.status_label.setText(meta['error']);return
                 image=QImage.fromData(png,'PNG');pixmap=QPixmap.fromImage(image)
-                self.image_label.setPixmap(pixmap);self.image_label.setFixedSize(pixmap.size());self.image_label.ratio=scale
-                changed=self.reading_key!=key
-                self.current_glyphs=[Glyph(g['index'],g['text'],tuple(g['rect']),g['object_index']) for g in meta['glyphs']]
+                if meta.get('draft'):
+                    pixmap=pixmap.scaled(max(1,round(width*logical_scale)),
+                        max(1,round(height*logical_scale)),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation)
+                actual_density = scale / logical_scale
+                if not meta.get('draft'):
+                    pixmap.setDevicePixelRatio(actual_density)
+                self.image_label.setPixmap(pixmap)
+                self.image_label.setFixedSize(pixmap.deviceIndependentSize().toSize())
+                self.image_label.ratio = logical_scale
+                changed=self.reading_key!=key or not meta.get('intermediate')
+                self.current_glyphs=[Glyph(g['index'],g['text'],tuple(g['rect']),g['object_index'],g.get('baseline')) for g in meta['glyphs']]
                 self.reading_key=key
                 if changed:
                     self.review_annotations=meta.get('annotations',[]);self.review_dock.set_annotations(self.review_annotations)
                 self.image_label.search_rects=self.pending_match[1] if self.pending_match and self.pending_match[0]==index else []
                 self.image_label.update();self.zoom_label.setText(f'{round(self.zoom*100)}%')
+                if meta.get('intermediate'):
+                    self.detail_timer.start(90)
                 self.page_number.blockSignals(True);self.page_number.setValue(index+1);self.page_number.blockSignals(False);self.update_status()
             self.renderer.submit(self.document.sources[page.source],page,scale,completed,reading=True,index=index,total=len(self.document.pages))
         except Exception as exc:
             self.image_label.clear()
             self.image_label.setText("تعذر عرض هذه الصفحة")
             self.status_label.setText(f"تعذر عرض الصفحة: {exc}")
+
+    def render_visible_detail(self):
+        if self.view_mode!='single' or self.fit_mode or not self.document.pages:return
+        index=self.pages.currentRow()
+        if index<0 or self.image_label.pixmap().isNull():return
+        page=self.document.pages[index]
+        self.renderer.cancel_tiles()
+        self._detail_serial=getattr(self,'_detail_serial',0)+1
+        detail_serial=self._detail_serial
+        if page.rotation:return
+        width,height=self.display_size(page)
+        logical=self.image_label.ratio
+        if logical<.2:return
+        viewport=self.preview.viewport()
+        origin=self.image_label.mapFrom(viewport,QPoint(0,0))
+        left=max(0,min(width-1,origin.x()/logical))
+        top=max(0,min(height-1,origin.y()/logical))
+        right=min(width,left+viewport.width()/logical)
+        bottom=min(height,top+viewport.height()/logical)
+        if right-left<10 or bottom-top<10:return
+        density=min(self.preview.devicePixelRatioF(),2)
+        scale=min(max(logical*density,logical*1.5),2.5)
+        crop=(left,height-bottom,width-right,top)
+        rect=QRectF(left*logical,top*logical,(right-left)*logical,(bottom-top)*logical)
+        serial=self._view_serial
+        def completed(meta,png):
+            if (serial!=self._view_serial or detail_serial!=self._detail_serial
+                    or index!=self.pages.currentRow() or meta.get('error')):return
+            pixmap=QPixmap.fromImage(QImage.fromData(png,'PNG'))
+            if pixmap.isNull():return
+            self.image_label.detail_tile=(rect,pixmap)
+            self.image_label.update()
+        self.renderer.submit(self.document.sources[page.source],page,scale,completed,
+                             index=index,total=len(self.document.pages),crop=crop)
 
     def display_size(self,reference):
         page=self.document.sources[reference.source].reader.pages[reference.index]
@@ -1623,13 +1709,99 @@ class MainWindow(QMainWindow):
 
     def clear_text_selection(self):
         self.selected_text='';self.selection_rects=[];self.selection_char_ids=[]
+        self.inline_selection=None
         if hasattr(self,'image_label'):
             self.image_label.selected_rects=[];self.image_label.update()
 
     def select_page_text(self,rect):
+        self.inline_selection=None
         self.selected_text,self.selection_rects,self.selection_char_ids=select_region(self.current_glyphs,(rect.x(),rect.y(),rect.width(),rect.height()))
+        if not self.selected_text and self.view_mode=='single' and self.pages.currentRow()>=0:
+            reference=self.document.pages[self.pages.currentRow()]
+            source=self.document.sources[reference.source]
+            if not reference.rotation:
+                try:
+                    located=run_task(self,'تحديد النص على اللوحة',lambda report,cancelled:text_object_at(
+                        source.data,reference.index,rect.center().x(),rect.center().y(),source.password))
+                    if located:
+                        self.inline_selection=located
+                        self.selected_text=located[1]
+                        self.selection_rects=[located[2]]
+                except JobCancelled:pass
+                except Exception as exc:self.statusBar().showMessage(str(exc),8000)
         self.image_label.selected_rects=self.selection_rects;self.image_label.update()
         self.statusBar().showMessage(f'{len(self.selected_text)} حرف محدد — Ctrl+C للنسخ' if self.selected_text else 'لا يوجد نص في هذا التحديد. قد تحتاج الصفحة المصورة إلى OCR.',10000)
+
+    def close_inline_text_input(self):
+        editor=getattr(self,'inline_text_input',None)
+        if editor is not None:
+            self.inline_text_input=None;editor.deleteLater()
+
+    def edit_selected_text_inline(self):
+        if not (self.selection_char_ids or self.inline_selection) or self.view_mode!='single':
+            self.statusBar().showMessage('اعرض صفحة واحدة وحدد النص على الورقة، ثم اضغط F2.',10000);return
+        index=self.pages.currentRow()
+        if index<0:return
+        selected=self.selected_text.strip()
+        if selected and any('\u0600' <= char <= '\u06ff' for char in selected):
+            # Arabic shaping commonly spans multiple PDF text objects.
+            self.selection_char_ids=[];self.inline_selection=None
+            self.edit_page_content()
+            page_editor=self._page_editor
+            if page_editor is not None:
+                match=next((i for i,entry in enumerate(page_editor.entries)
+                            if entry.kind=='text' and selected in entry.text),None)
+                if match is not None:page_editor.objects.setCurrentRow(match)
+            return
+        reference=self.document.pages[index]
+        source=self.document.sources[reference.source]
+        if (reference.rotation or reference.overlays or
+            len({p.source for p in self.document.pages})!=1 or len(self.document.pages)!=len(source.reader.pages) or
+            any(p.source!=reference.source or p.index!=i or p.rotation or p.overlays for i,p in enumerate(self.document.pages))):
+            self.statusBar().showMessage('هذا التعديل المباشر متاح للمستند الأصلي غير المدور؛ استخدم محرر الصفحة للحالات الأخرى.',12000);return
+        if self.inline_selection:
+            owner,text,(left,top,width,height)=self.inline_selection
+            right=left+width;bottom=top+height
+        else:
+            owners={g.object_index for g in self.current_glyphs if g.index in self.selection_char_ids}
+            if len(owners)!=1 or None in owners:
+                self.statusBar().showMessage('حدد نص عنصر واحد فقط للتعديل.',10000);return
+            owner=owners.pop();glyphs=[g for g in self.current_glyphs if g.object_index==owner]
+            if not glyphs:return
+            text=''.join(g.text for g in glyphs).strip()
+            if not text:return
+            left=min(g.rect[0] for g in glyphs);top=min(g.rect[1] for g in glyphs)
+            right=max(g.rect[0]+g.rect[2] for g in glyphs);bottom=max(g.rect[1]+g.rect[3] for g in glyphs)
+        if '\ufffd' in text:
+            self.statusBar().showMessage('خريطة حروف الخط الأصلي تالفة؛ يلزم OCR أو خط بديل قبل تعديل هذا النص.',12000);return
+        ratio=self.image_label.ratio
+        self.close_inline_text_input()
+        editor=QLineEdit(self.image_label);self.inline_text_input=editor
+        editor.setObjectName('inlineTextInput');editor.setText(text)
+        editor.setToolTip('عدّل النص هنا ثم اضغط Enter للتطبيق، أو Esc للإلغاء. قد يختلف عرض الخط المضمّن بعد تغيير الحروف.')
+        editor.setGeometry(max(0,round(left*ratio)-3),max(0,round(top*ratio)-4),
+                           max(180,round((right-left)*ratio)+20),max(30,round((bottom-top)*ratio)+12))
+        editor.installEventFilter(self)
+        editor.returnPressed.connect(lambda:self.apply_inline_text_edit(index,owner,source.data,text,source.password))
+        editor.show();editor.raise_();editor.setFocus();editor.selectAll()
+
+    def apply_inline_text_edit(self,index,owner,source_data,original,password=''):
+        editor=getattr(self,'inline_text_input',None)
+        if editor is None:return
+        replacement=editor.text()
+        if replacement==original:self.close_inline_text_input();return
+        if not replacement.strip():
+            self.statusBar().showMessage('لا يمكن ترك العنصر النصي فارغًا.',8000);return
+        self.close_inline_text_input()
+        try:
+            changed=run_task(self,'تعديل النص على الورقة',
+                lambda report,cancelled:edit_text_object_direct(source_data,index,owner,replacement,password))
+            if self.pages.currentRow()!=index:return
+            self.document.replace_full_source(changed,self.document.sources[self.document.pages[index].source].name,password)
+            self.refresh(index)
+            self.statusBar().showMessage('طُبّق التعديل. احفظ نسخة لحفظه على القرص.',12000)
+        except JobCancelled:pass
+        except Exception as exc:self.error(exc)
 
     def copy_selected_text(self):
         if self.selected_text:
@@ -1665,6 +1837,36 @@ class MainWindow(QMainWindow):
         kind=gesture['tool'];self.image_label.tool='select';self.image_label.setCursor(Qt.CursorShape.IBeamCursor)
         if not self.document.pages or self.reading_key!=(self.document.pages[self.pages.currentRow()],len(self.document.pages)):return
         start,end=gesture['start'],gesture['end'];payload={}
+        if kind=='measure-reference':
+            from math import hypot
+            paper=hypot(end[0]-start[0],end[1]-start[1])
+            if paper<=0:self.error('اسحب خطًا واضحًا على المسافة المرجعية.');return
+            real,ok=QInputDialog.getDouble(self,'مقياس الرسم',
+                'الطول الحقيقي للخط المحدد:',1,0.001,1000000,3)
+            if not ok:return
+            unit,ok=QInputDialog.getText(self,'وحدة القياس','الوحدة (مثل متر):',text='متر')
+            if not ok:return
+            self._engineering_units_per_point=calibrated_scale(paper,real)
+            self._engineering_unit=unit.strip() or 'وحدة'
+            self.image_label.tool='measure';self.image_label.setCursor(Qt.CursorShape.CrossCursor)
+            self.statusBar().showMessage('اسحب خطًا آخر لقياس المسافة. Esc للإلغاء.',15000)
+            return
+        if kind=='measure':
+            try:
+                length=distance(start,end,self._engineering_units_per_point)
+                self.statusBar().showMessage(f'المسافة: {length:.3f} {self._engineering_unit}',20000)
+                QMessageBox.information(self,'قياس اللوحة',f'المسافة: {length:.3f} {self._engineering_unit}')
+            except Exception as exc:self.error(exc)
+            return
+        if kind=='measure-area':
+            try:
+                x1,y1=start;x2,y2=end
+                value=area([(x1,y1),(x2,y1),(x2,y2),(x1,y2)],self._engineering_units_per_point)
+                message=f'المساحة المستطيلة: {value:.3f} {self._engineering_unit}²'
+                self.statusBar().showMessage(message,20000)
+                QMessageBox.information(self,'قياس اللوحة',message)
+            except Exception as exc:self.error(exc)
+            return
         if kind=='form':
             x,y=min(start[0],end[0]),min(start[1],end[1]);w,h=abs(end[0]-start[0]),abs(end[1]-start[1])
             spec=self._pending_form_field;self._pending_form_field=None
@@ -1723,6 +1925,43 @@ class MainWindow(QMainWindow):
             return
         else:return
         self.apply_review_action(kind,payload)
+
+    def begin_measure_distance(self):
+        if not self.document.pages:return
+        self.image_label.tool='measure-reference';self.image_label.setCursor(Qt.CursorShape.CrossCursor)
+        self.statusBar().showMessage('اسحب خطًا فوق مسافة معروفة على اللوحة لضبط المقياس. Esc للإلغاء.',15000)
+
+    def begin_measure_area(self):
+        if not self.document.pages:return
+        if not getattr(self,'_engineering_units_per_point',None):
+            self.begin_measure_distance()
+            self.statusBar().showMessage('اضبط المقياس أولًا، ثم اختر قياس المساحة مرة أخرى.',15000)
+            return
+        self.image_label.tool='measure-area';self.image_label.setCursor(Qt.CursorShape.CrossCursor)
+        self.statusBar().showMessage('اسحب مستطيلًا على اللوحة لحساب مساحته. Esc للإلغاء.',15000)
+
+    def show_pdf_layers(self):
+        if not self.document.pages:return
+        reference=self.document.pages[self.pages.currentRow()]
+        reader=self.document.sources[reference.source].reader
+        props=reader.trailer['/Root'].get('/OCProperties')
+        groups=props.get_object().get('/OCGs',[]) if props else []
+        if not groups:
+            QMessageBox.information(self,'طبقات PDF','لا يحتوي هذا الملف على طبقات PDF اختيارية.')
+            return
+        names=[str(group.get_object().get('/Name','طبقة بلا اسم')) for group in groups]
+        dialog=QDialog(self);dialog.setWindowTitle(f'طبقات PDF — {len(names)} طبقة')
+        dialog.resize(520,620)
+        layout=QVBoxLayout(dialog)
+        search=QLineEdit();search.setPlaceholderText('ابحث عن اسم طبقة…')
+        layout.addWidget(search)
+        items=QListWidget();layout.addWidget(items)
+        def filter_names(query=''):
+            items.clear();matching=(name for name in names if query.casefold() in name.casefold())
+            for name in matching:items.addItem(name)
+        search.textChanged.connect(filter_names)
+        filter_names()
+        dialog.exec()
 
     def begin_secure_redaction(self):
         if not self.document.pages:return
@@ -1855,19 +2094,63 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0,lambda:self.preview.verticalScrollBar().setValue(
                 self.preview.verticalScrollBar().minimum() if direction>0 else self.preview.verticalScrollBar().maximum()))
 
+    def zoom_button(self, enlarge):
+        button = self.button('', lambda: self.change_zoom(1.25 if enlarge else .8))
+        button.setFixedSize(28, 26)
+        button.setToolTip('تكبير · Ctrl + عجلة الماوس' if enlarge else 'تصغير · Ctrl + عجلة الماوس')
+        icon = QPixmap(22, 22)
+        icon.fill(Qt.GlobalColor.transparent)
+        with QPainter(icon) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor('#087a63'), 1.7))
+            painter.drawEllipse(2, 2, 13, 13)
+            painter.drawLine(13, 13, 19, 19)
+            painter.drawLine(5, 8, 12, 8)
+            if enlarge:
+                painter.drawLine(8, 5, 8, 12)
+        button.setIcon(QIcon(icon))
+        return button
+
     def change_zoom(self, factor):
+        if self._page_editor is not None:
+            canvas = self._page_editor.canvas
+            canvas.zoom_factor = min(3, max(.2, canvas.zoom_factor * factor))
+            canvas.fit_page_width()
+            return
         self.fit_mode = False
+        previous=self.zoom
         self.zoom = min(3, max(0.15, self.zoom * factor))
-        self.schedule_preview()
+        if self.view_mode == 'single':
+            current=self.pages.currentRow()
+            if (current>=0 and self.reading_key==(self.document.pages[current],len(self.document.pages))
+                    and not self.image_label.pixmap().isNull() and previous):
+                factor=self.zoom/previous
+                old=self.image_label.pixmap()
+                target=old.deviceIndependentSize()
+                scaled=old.scaled(max(1,round(target.width()*factor)),
+                    max(1,round(target.height()*factor)),
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+                self.image_label.detail_tile=None
+                self.image_label.setPixmap(scaled)
+                self.image_label.setFixedSize(scaled.deviceIndependentSize().toSize())
+                self.image_label.ratio*=factor
+                self.zoom_label.setText(f'{round(self.zoom*100)}%')
+                self.detail_timer.start(0)
+            else:self.schedule_preview()
+        else:
+            self.rebuild_continuous_view()
 
     def fit_page(self):
         self.fit_mode = True
-        self.schedule_preview()
+        if self.view_mode == 'single':
+            self.schedule_preview()
+        else:
+            self.rebuild_continuous_view()
 
     def actual_size(self):
         self.zoom = 1.0
-        self.fit_mode = False
-        self.schedule_preview()
+        self.change_zoom(1)
 
     def rotate(self, degrees):
         indexes = self.selected()
@@ -1973,6 +2256,8 @@ class MainWindow(QMainWindow):
     def edit_page_content(self):
         if not self.document.pages:
             return
+        if (self.selection_char_ids or self.inline_selection) and self.view_mode=='single':
+            self.edit_selected_text_inline();return
         if self._page_editor is not None:
             self.viewer_stack.setCurrentWidget(self._page_editor)
             return
@@ -2399,7 +2684,8 @@ class MainWindow(QMainWindow):
     def confirm_save_preflight(self):
         """Warn about issues that can materially affect the saved result."""
         try:
-            report=preflight_pdf(self.assembled_bytes('فحص سريع قبل الحفظ'))
+            data=self.document.raw_source_bytes() or self.assembled_bytes('فحص سريع قبل الحفظ')
+            report=preflight_pdf(data)
         except JobCancelled:return False
         except Exception:return True
         important=[issue for issue in report.issues if issue.code in ('signatures','javascript','fonts')]
@@ -2417,7 +2703,7 @@ class MainWindow(QMainWindow):
             return
         if not self.confirm_print_preflight():return
         try:
-            data=self.document_job('تجهيز معاينة الطباعة','assemble',{})['data']
+            data=self.document.raw_source_bytes() or self.document_job('تجهيز معاينة الطباعة','assemble',{})['data']
             self.run_professional_print(data,len(self.document.pages),self.pages.currentRow(),self.selected(),self.document_name.text())
         except JobCancelled:pass
         except Exception as exc:
@@ -2448,7 +2734,7 @@ class MainWindow(QMainWindow):
         finally:progress.close()
 
     def confirm_print_preflight(self):
-        try:report=preflight_pdf(self.assembled_bytes('فحص سريع قبل الطباعة'))
+        try:report=preflight_pdf(self.document.raw_source_bytes() or self.assembled_bytes('فحص سريع قبل الطباعة'))
         except JobCancelled:return False
         except Exception:return True
         important=[issue for issue in report.issues if issue.code in ('fonts','blank_pages')]
@@ -2484,9 +2770,20 @@ class MainWindow(QMainWindow):
             ocr_label, ok = QInputDialog.getItem(self, 'إجراء جديد', 'التعرف على النص قبل باقي الخطوات:',
                                                 list(ocr_options), 0, False)
             if not ok:return
+            office_options = {'PDF': '', 'Word': 'docx', 'Excel': 'xlsx', 'PowerPoint': 'pptx'}
+            output_label, ok = QInputDialog.getItem(self, 'إجراء جديد', 'صيغة الناتج:',
+                                                   list(office_options), 0, False)
+            if not ok:return
+            rotate_first = False
+            if ocr_options[ocr_label] and rotation_label != 'بدون تدوير':
+                order, ok = QInputDialog.getItem(self, 'إجراء جديد', 'ترتيب التدوير والتعرف على النص:',
+                                                 ['OCR ثم التدوير', 'التدوير ثم OCR'], 0, False)
+                if not ok:return
+                rotate_first = order == 'التدوير ثم OCR'
             workflow={'name':name.strip(),'rotation':{'بدون تدوير':0,'90°':90,'180°':180,'270°':270}[rotation_label],
                       'watermark':watermark.strip(),'numbering':numbering_label=='نعم','merge':merge_label=='نعم',
-                      'ocr_language':ocr_options[ocr_label]}
+                      'ocr_language':ocr_options[ocr_label], 'office_format':office_options[output_label],
+                      'rotate_before_ocr':rotate_first}
             try:
                 workflows=[item for item in workflows if item['name'].casefold()!=workflow['name'].casefold()]
                 workflows.append(workflow);save_workflows(workflows)
@@ -2532,6 +2829,19 @@ class MainWindow(QMainWindow):
         self.print_document()
 
     def export(self, indexes=None):
+        raw=self.document.raw_source_bytes() if indexes is None else None
+        if raw is not None:
+            path,_=QFileDialog.getSaveFileName(self,'حفظ نسخة مطابقة لبنية المستند',
+                self.default_name('edited'),'PDF (*.pdf)')
+            if not path:return False
+            if not path.lower().endswith('.pdf'):path+='.pdf'
+            try:
+                run_task(self,'حفظ نسخة PDF',lambda report,cancelled:atomic_write(path,raw))
+                self.document.mark_saved();self.last_output=Path(path);self.update_status()
+                self.statusBar().showMessage(f'تم الحفظ مع الحفاظ على طبقات الملف وحمايته: {path}',12000)
+                return True
+            except JobCancelled:return False
+            except Exception as exc:self.error(exc);return False
         chosen = range(len(self.document.pages)) if indexes is None else indexes
         encrypted = any(self.document.sources[self.document.pages[i].source].reader.is_encrypted for i in chosen)
         options = SaveDialog(self, "استخراج صفحات" if indexes is not None else "حفظ نسخة PDF", encrypted)

@@ -3,18 +3,18 @@ from pathlib import Path
 import sys
 
 import pypdfium2 as pdfium
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal, QSize, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal, QSize, QPropertyAnimation, QEasingCurve, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTransform, QTextCursor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFrame,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFontComboBox, QFormLayout,
     QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QInputDialog,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
-    QTableWidget, QTableWidgetItem, QMenu, QGraphicsOpacityEffect, QLineEdit)
+    QTableWidget, QTableWidgetItem, QMenu, QGraphicsOpacityEffect, QLineEdit, QGraphicsProxyWidget)
 
 from .editing import (edit_page, following_flow_indexes, inspect_page, prepare_page,
                       insert_table, infer_table, replace_table, transform_objects,
                       reorder_objects, rotate_objects, configure_paragraph_option)
-from .rendering import render_image, ensure_font_support
+from .rendering import render_image, ensure_font_support, text_font
 from .textlayout import extract_text, group_text
 from .fonts import install_font
 
@@ -73,6 +73,13 @@ class EditCanvas(QGraphicsView):
         self.table_guides = {}
         self.table_drag = None
         self.table_cell_proxy = None
+        self.page_bytes = None
+        self.page_pixmap = None
+        self.page_scale = 0
+        self.zoom_factor = 1.0
+        self.sharpen_timer = QTimer(self)
+        self.sharpen_timer.setSingleShot(True)
+        self.sharpen_timer.timeout.connect(self.sharpen_page)
 
     def set_page(self, data):
         self.table_guides = {}
@@ -87,7 +94,10 @@ class EditCanvas(QGraphicsView):
             scale = min(1.5, 1500/max(width, height))
             image = render_image(pdf, 0, scale)
         self.scene().clear(); self.selection = None; self.handles = []; self.guide_items = []
-        item = self.scene().addPixmap(QPixmap.fromImage(image)); item.setScale(1/scale)
+        self.page_bytes = data
+        self.page_pixmap = self.scene().addPixmap(QPixmap.fromImage(image))
+        self.page_pixmap.setScale(1/scale)
+        self.page_scale = scale
         self.scene().setSceneRect(0, 0, width, height)
         self.fit_page_width()
 
@@ -95,7 +105,36 @@ class EditCanvas(QGraphicsView):
         if self.sceneRect().width()<=0:return
         self.resetTransform()
         scale=max(.1,(self.viewport().width()-34)/self.sceneRect().width())
-        self.scale(scale,scale)
+        self.scale(scale*self.zoom_factor,scale*self.zoom_factor)
+        self.sharpen_timer.start(120)
+
+    def sharpen_page(self):
+        if self.page_bytes is None or self.page_pixmap is None:
+            return
+        rect = self.sceneRect()
+        scale = min(self.transform().m11()*self.devicePixelRatioF(),
+                    4600/max(rect.width(), rect.height(), 1),
+                    (6_000_000/max(rect.width()*rect.height(), 1))**.5)
+        if scale <= self.page_scale * 1.1:
+            return
+        try:
+            with pdfium.PdfDocument(self.page_bytes) as document:
+                image = render_image(document, 0, scale)
+            self.page_pixmap.setPixmap(QPixmap.fromImage(image))
+            self.page_pixmap.setScale(1/scale)
+            self.page_scale = scale
+        except (ValueError, RuntimeError, pdfium.PdfiumError):
+            return
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta:
+                self.zoom_factor = min(3, max(.2, self.zoom_factor * 1.25**(delta/120)))
+                self.fit_page_width()
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def highlight(self, rect):
         if self.selection is not None:
@@ -150,6 +189,9 @@ class EditCanvas(QGraphicsView):
                     self.table_cell_proxy.widget().cancelled.emit()
                 return
             for item in self.items(event.position().toPoint()):
+                if isinstance(item, QGraphicsProxyWidget):
+                    super().mousePressEvent(event)
+                    return
                 boundary = self.table_guides.get(item)
                 if boundary is not None:
                     center = item.rect().center()
@@ -231,7 +273,7 @@ class EditCanvas(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if self.table_cell_proxy is not None:
+        if self.table_cell_proxy is not None or isinstance(self.scene().focusItem(), QGraphicsProxyWidget):
             super().keyPressEvent(event)
             return
         if self.selection is not None and event.key() in (Qt.Key.Key_Left,Qt.Key.Key_Right,Qt.Key.Key_Up,Qt.Key.Key_Down):
@@ -247,7 +289,7 @@ class EditCanvas(QGraphicsView):
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.drag_mode = self.drag_origin = self.drag_rect = self.start = None
-            if self.table_cell_proxy is not None:
+            if any(isinstance(item, QGraphicsProxyWidget) for item in self.items(event.position().toPoint())):
                 super().mouseDoubleClickEvent(event)
                 return
             self.text_double_clicked.emit(self.mapToScene(event.position().toPoint()))
@@ -725,6 +767,7 @@ class PageEditorDialog(QDialog):
             bounds = bounds.united(QRectF(*entry.rect))
         text_entries = [entry for entry in selected if entry.kind == 'text']
         only_text = len(text_entries) == len(selected)
+        font_notice = ''
         self.text.setPlainText(''.join(entry.text for entry in text_entries))
         if only_text:
             sample = text_entries[0]
@@ -734,7 +777,20 @@ class PageEditorDialog(QDialog):
             aliases = {'Helvetica': 'Arial', 'Times-Roman': 'Times New Roman', 'Courier': 'Courier New'}
             family = aliases.get(family, family)
             available = {name.casefold(): name for name in QFontDatabase.families()}
-            family = available.get(family.casefold(), 'Segoe UI')
+            installed_family = available.get(family.casefold())
+            if installed_family is None:
+                # Embedded PDF resources frequently use PostScript names such
+                # as SegoeUI, while Windows lists the family as Segoe UI.
+                target_name = ''.join(char for char in family.casefold() if char.isalnum())
+                candidates = [
+                    name for key, name in available.items()
+                    if ''.join(char for char in key if char.isalnum()) == target_name
+                ]
+                if len(candidates) == 1:
+                    installed_family = candidates[0]
+            if installed_family is None and self.group_mode.currentData() != 'ocr':
+                font_notice = f'عند إعادة كتابة النص، سيُستخدم Segoe UI بدل «{family}» لأنه غير متاح على الجهاز.'
+            family = installed_family or 'Segoe UI'
             self.font.setCurrentFont(QFont(family)); self.bold.setChecked(sample.bold)
             color_index = self.color.findData(sample.color)
             if color_index < 0:
@@ -754,10 +810,12 @@ class PageEditorDialog(QDialog):
         self._flow_base_rect = QRectF(bounds) if only_text and self.group_mode.currentData() == 'paragraph' else None
         self._selection_base_rect = QRectF(bounds)
         self._selection_text_style = self.current_text_style() if only_text else None
-        self.status.setText(f'تم تحديد {len(selected)} عنصر. الاستبدال أو الحذف يخص العناصر المحددة فقط.')
+        self.status.setText(font_notice or f'تم تحديد {len(selected)} عنصر. الاستبدال أو الحذف يخص العناصر المحددة فقط.')
         self.pending = False
         if only_text:
             self.open_direct_editor()
+            if font_notice and self.direct_editor is not None:
+                self.direct_editor.setToolTip(font_notice)
             if self.group_mode.currentData() == 'object':
                 self._selection_base_rect = self.rect()
 
@@ -795,6 +853,7 @@ class PageEditorDialog(QDialog):
         floating.setStyleSheet('QWidget { background: #24323d; color: white; } QPushButton { min-height: 24px; padding: 3px 10px; }')
         floating_layout = QHBoxLayout(floating); floating_layout.setContentsMargins(4, 3, 4, 3); floating_layout.setSpacing(4)
         mini_font = QFontComboBox(); mini_font.setCurrentFont(self.font.currentFont()); mini_font.setMaximumWidth(145)
+        mini_font.setAccessibleName('خط النص على الصفحة')
         mini_font.setToolTip('الخط'); mini_font.currentFontChanged.connect(self.font.setCurrentFont); floating_layout.addWidget(mini_font)
         mini_size = QDoubleSpinBox(); mini_size.setRange(4,200); mini_size.setValue(self.size.value()); mini_size.setMaximumWidth(65)
         mini_size.setToolTip('حجم الخط'); mini_size.valueChanged.connect(self.size.setValue); floating_layout.addWidget(mini_size)
@@ -817,7 +876,7 @@ class PageEditorDialog(QDialog):
         floating.adjustSize()
         toolbar_y = rect.top() - floating.sizeHint().height() - 4
         if toolbar_y < 0: toolbar_y = rect.bottom() + 4
-        toolbar_proxy.setPos(rect.left(), toolbar_y)
+        toolbar_proxy.setPos(max(0, min(rect.left(), self.width - floating.sizeHint().width())), toolbar_y)
         self.direct_toolbar_proxy = toolbar_proxy
         editor.setFocus(); editor.selectAll()
         self.status.setText('عدّل النص في مكانه. انقر خارج المربع للحفظ تلقائيًا، أو استخدم Ctrl+Enter للتطبيق وEsc للإلغاء.')
@@ -868,15 +927,17 @@ class PageEditorDialog(QDialog):
         if flow and candidates:
             available=max(0,self.height-max(other.bottom() for other in candidates))
             bottom=min(self.height,self._flow_base_rect.bottom()+available)
-        rect.setHeight(max(self.size.value()*1.9,min(wanted_height,bottom-rect.top())))
+        available_height = max(1, min(self.height, bottom) - rect.top())
+        rect.setHeight(min(available_height, wanted_height))
         self.direct_proxy.setGeometry(rect)
         self.set_rect(rect)
 
     def update_direct_style(self, *_):
         if self.direct_editor is None:
             return
-        font = QFont(self.font.currentFont())
-        font.setPointSizeF(self.size.value()); font.setBold(self.bold.isChecked())
+        font = text_font(self.font.currentFont().family(), self.size.value(), self.bold.isChecked())
+        # Scene coordinates are PDF points, independent of the Windows DPI.
+        font.setPixelSize(max(1, round(self.size.value())))
         self.direct_editor.setFont(font)
         document = self.direct_editor.document()
         document.setDefaultTextOption(configure_paragraph_option(

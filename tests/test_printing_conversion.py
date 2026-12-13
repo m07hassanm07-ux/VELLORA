@@ -156,12 +156,36 @@ class PrintingAndConversionTests(unittest.TestCase):
         for value in ('javascript:alert(1)','file:///C:/private.pdf','--no-sandbox','example.com'):
             with self.assertRaises(ConversionError):web_to_pdf(value)
 
+    def test_word_export_reports_last_stage_and_preserves_cancellation(self):
+        def stop_worker(args, folder, progress, timeout):
+            Path(args[-1]).with_suffix('.stage').write_text('فتح PDF', encoding='utf-8')
+            raise failure
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'test.docx'
+            with patch('waraq.conversion.office_export_available', return_value=True), \
+                    patch('waraq.conversion.run_process', side_effect=stop_worker):
+                failure = ConversionError('timeout')
+                with self.assertRaisesRegex(ConversionError, 'فتح PDF'):
+                    export_pdf_office(b'test', target, 'docx')
+                failure = ConversionCancelled('cancelled')
+                with self.assertRaises(ConversionCancelled):
+                    export_pdf_office(b'test', target, 'docx')
+            self.assertFalse(target.exists())
+
     def test_office_export_validation_and_table_rows(self):
         self.assertEqual(table_rows('Name  Amount\nAli\t10\n\nTotal  10'),[['Name','Amount'],['Ali','10'],['Total','10']])
         with self.assertRaisesRegex(ConversionError,'غير مدعومة'):
             export_pdf_office(b'%PDF-invalid','unused.bin','exe')
 
     def test_office_spatial_layout_and_background_sampling(self):
+        arabic = [
+            {'kind': 'text', 'text': 'البند', 'rect': (260, 20, 40, 12), 'size': 10},
+            {'kind': 'text', 'text': 'القيمة', 'rect': (100, 20, 45, 12), 'size': 10},
+            {'kind': 'text', 'text': 'مستلزمات مكتبية', 'rect': (210, 50, 90, 12), 'size': 10},
+            {'kind': 'text', 'text': '25', 'rect': (130, 50, 15, 12), 'size': 10},
+        ]
+        self.assertEqual(spatial_table(arabic, rtl=True), [['البند', 'القيمة'], ['مستلزمات مكتبية', '25']])
         entries=[{'kind':'text','text':'Name','rect':(30,40,80,15),'size':12},
                  {'kind':'text','text':'Amount','rect':(220,40,80,15),'size':12},
                  {'kind':'text','text':'Ali','rect':(30,70,80,15),'size':12},

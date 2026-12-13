@@ -1,6 +1,7 @@
 PySide6-Essentials==6.10.3
 pypdf[crypto]==6.10.0
 pypdfium2==5.14.0
+pikepdf==10.18.4
 Pillow==12.3.0
 pywin32==311; sys_platform == "win32"
 pyHanko==0.38.0

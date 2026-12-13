@@ -28,7 +28,9 @@ def snapshot(document,history=True):
     sources={sid:{'name':s.name,'data':s.data,'password':s.password,'path':str(s.path) if s.path else None}
         for sid,s in document.sources.items() if sid in used}
     saved={'pages':[asdict(p) for p in document._saved[0]],'metadata':dict(document._saved[1])}
-    return {'version':1,'current':current,'undo':undo,'redo':redo,'sources':sources,'saved':saved}
+    raw_source=document._raw_source_id if document.raw_source_bytes() is not None else None
+    return {'version':1,'current':current,'undo':undo,'redo':redo,'sources':sources,'saved':saved,
+            'raw_source_id':raw_source}
 
 
 def restore(state):
@@ -58,6 +60,10 @@ def restore(state):
         saved_pages=tuple(PageRef(p['source'],int(p['index']),int(p.get('rotation',0)),tuple(Overlay(**o) for o in p.get('overlays',[])),p['uid'],str(p.get('bookmark',''))) for p in saved['pages'])
         model._saved=(saved_pages,tuple(sorted(saved['metadata'].items())))
     else:model.mark_saved()
+    raw_source=state.get('raw_source_id')
+    if raw_source in model.sources:
+        model._raw_source_id=raw_source
+        model._raw_source_fingerprint=model.fingerprint()
     return model
 
 

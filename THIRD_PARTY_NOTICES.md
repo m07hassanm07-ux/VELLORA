@@ -10,6 +10,7 @@ Runtime dependencies:
 | Shiboken6 | 6.10.3 | LGPL-3.0 / GPL / commercial alternatives | https://code.qt.io/pyside/pyside-setup.git |
 | pypdf | 6.10.0 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 | pypdfium2 | 5.14.0 | Apache-2.0 or BSD-3-Clause wrapper; bundled PDFium and its dependencies carry additional notices | https://github.com/pypdfium2-team/pypdfium2 |
+| pikepdf / qpdf | 10.18.4 | MPL-2.0 for pikepdf; qpdf and bundled components have their own notices | https://github.com/pikepdf/pikepdf |
 | PDFium | bundled by pypdfium2 | BSD-style and component-specific notices | https://pdfium.googlesource.com/pdfium/ |
 | Pillow | 12.3.0 | MIT-CMU and bundled library notices | https://github.com/python-pillow/Pillow |
 | cryptography | 50.0.2 | Apache-2.0 or BSD-3-Clause, plus bundled cryptographic-library notices | https://github.com/pyca/cryptography |

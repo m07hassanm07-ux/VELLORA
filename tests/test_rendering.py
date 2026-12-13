@@ -7,12 +7,14 @@ import tempfile
 import unittest
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
 from pypdf import PdfReader, PdfWriter
 import pypdfium2 as pdfium
 
 from waraq.core import Document, Overlay
-from waraq.rendering import render_image, text_overlay
-from waraq.app import MainWindow, SaveDialog
+from waraq.rendering import render_image, render_page_image, text_overlay
+from waraq.app import MainWindow, PreviewArea, SaveDialog
 from qt_helpers import wait_for
 
 
@@ -20,6 +22,84 @@ class RenderingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_shared_page_render_and_selection_preserve_page_lifetime(self):
+        from waraq.textlayout import character_map
+        data = text_overlay(595, 842, Overlay('Selection sample', 'center', 26))
+        with pdfium.PdfDocument(data) as pdf:
+            expected = character_map(pdf, 0)
+            page = pdf[0]
+            try:
+                for rotation in (0, 90):
+                    self.assertEqual(render_page_image(page, .5, rotation),
+                                     render_image(pdf, 0, .5, rotation))
+                self.assertEqual(character_map(pdf, 0, page=page), expected)
+                self.assertEqual(len(character_map(pdf, 0, max_chars=3, page=page)[2]), 3)
+                self.assertEqual(page.get_size(), (595, 842))
+                self.assertFalse(render_page_image(page, .5).isNull())
+            finally:
+                page.close()
+
+    def test_control_wheel_zooms_without_changing_page(self):
+        preview = PreviewArea()
+        self.addCleanup(preview.close)
+        factors, pages = [], []
+        preview.zoom_requested.connect(factors.append)
+        preview.page_requested.connect(pages.append)
+        preview.wheelEvent(_wheel_event(120, Qt.KeyboardModifier.ControlModifier))
+        preview.wheelEvent(_wheel_event(-120, Qt.KeyboardModifier.ControlModifier))
+        self.assertEqual(factors, [1.25, .8])
+        self.assertEqual(pages, [])
+        preview.wheelEvent(_wheel_event(-120, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(pages, [1])
+
+    def test_render_delivers_image_before_selection_metadata(self):
+        from waraq.render_service import ProcessRenderer
+        model = Document()
+        model.import_bytes('sample.pdf', text_overlay(595, 842, Overlay('Selectable text', 'center', 26)))
+        renderer = ProcessRenderer()
+        self.addCleanup(renderer.close)
+        results = []
+        ref = model.pages[0]
+        renderer.submit(model.sources[ref.source], ref, .5,
+                        lambda meta, png: results.append((meta, png)), reading=True)
+        wait_for(lambda: any(not m.get('intermediate') for m, _ in results))
+        final = next(m for m, _ in results if not m.get('intermediate'))
+        self.assertNotIn('error', final)
+        self.assertTrue(final['glyphs'])
+        self.assertTrue(all(png for _, png in results))
+        self.assertFalse(renderer.pending)
+
+    def test_navigation_discards_obsolete_zoom_tile(self):
+        from waraq.render_service import ProcessRenderer
+        model=Document()
+        model.import_bytes('first.pdf',text_overlay(595,842,Overlay('First page','center',24)))
+        model.import_bytes('second.pdf',text_overlay(595,842,Overlay('Second page','center',24)))
+        renderer=ProcessRenderer();self.addCleanup(renderer.close)
+        old=[];new=[]
+        first,second=model.pages
+        renderer.submit(model.sources[first.source],first,1.2,
+                        lambda meta,png:old.append((meta,png)),crop=(100,100,100,100))
+        renderer.cancel_tiles()
+        renderer.submit(model.sources[second.source],second,.5,
+                        lambda meta,png:new.append((meta,png)),reading=True)
+        wait_for(lambda:any(not meta.get('intermediate') for meta,_ in new))
+        self.assertFalse(old)
+        self.assertTrue(new[-1][1],new[-1][0])
+        self.assertNotIn('error',new[-1][0])
+
+    def test_large_sheet_keeps_requested_zoom_under_pixel_budget(self):
+        writer=PdfWriter();writer.add_blank_page(5000,3000)
+        output=BytesIO();writer.write(output)
+        window=MainWindow()
+        self.addCleanup(lambda:(window.document.mark_saved(),window.close()))
+        window.document.import_bytes('sheet.pdf',output.getvalue())
+        window.refresh();window.fit_mode=False;window.zoom=1.0
+        window.render_current()
+        wait_for(lambda:window.reading_key==(window.document.pages[0],1))
+        self.assertAlmostEqual(window.image_label.ratio,4600/5000,delta=.01)
+        self.assertAlmostEqual(window.image_label.width(),4600,delta=3)
+        self.assertFalse(window.image_label.pixmap().isNull())
 
     def test_arabic_overlay_is_vector_pdf_with_visible_glyphs(self):
         data = text_overlay(595, 842, Overlay("مرحبًا بك في ورّاق PDF", "center", 26))
@@ -77,3 +157,6 @@ class RenderingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+def _wheel_event(delta, modifiers):
+    return QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(), QPoint(0, delta),
+                       Qt.MouseButton.NoButton, modifiers, Qt.ScrollPhase.NoScrollPhase, False)
