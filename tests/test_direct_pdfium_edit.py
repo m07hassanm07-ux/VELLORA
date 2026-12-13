@@ -18,6 +18,7 @@ from waraq.rendering import text_overlay
 from waraq.textlayout import character_map, extract_text, text_object_at
 from waraq.projects import snapshot,restore
 from pypdf import PdfWriter
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject
 
 
 class DirectPdfiumEditTests(unittest.TestCase):
@@ -63,6 +64,27 @@ class DirectPdfiumEditTests(unittest.TestCase):
     def test_rejects_invalid_object_without_output(self):
         buffer=BytesIO();pdf=canvas.Canvas(buffer);pdf.drawString(40,700,'Original');pdf.save()
         with self.assertRaises(ValueError):edit_text_object_direct(buffer.getvalue(),0,999,'Replacement')
+
+    def test_editor_handles_indirect_descendant_font_array(self):
+        from waraq.editing import edit_page
+        buffer=BytesIO();pdf=canvas.Canvas(buffer);pdf.drawString(40,700,'Original');pdf.save()
+        writer=PdfWriter(clone_from=PdfReader(BytesIO(buffer.getvalue())))
+        page=writer.pages[0]
+        resources=page['/Resources'].get_object()
+        fonts=resources['/Font'].get_object()
+        descendant=writer._add_object(DictionaryObject())
+        descendants=writer._add_object(ArrayObject([descendant]))
+        fonts[NameObject('/UnusedComposite')]=writer._add_object(DictionaryObject({
+            NameObject('/Type'):NameObject('/Font'),
+            NameObject('/Subtype'):NameObject('/Type0'),
+            NameObject('/BaseFont'):NameObject('/SampleSubset'),
+            NameObject('/DescendantFonts'):descendants,
+        }))
+        original=BytesIO();writer.write(original);writer.close()
+        index=next(item.index for item in inspect_page(original.getvalue())[2] if item.text=='Original')
+        changed=edit_page(original.getvalue(),[index],text='Replacement',rect=(40,120,200,30))
+        self.assertIn('Replacement',extract_text(changed))
+        self.assertNotIn('Original',extract_text(changed))
 
     def test_refuses_font_with_broken_arabic_unicode_map(self):
         data=text_overlay(595,842,Overlay('مرحبا بالعالم'))

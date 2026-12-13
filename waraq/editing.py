@@ -279,7 +279,9 @@ def _distinguish_embedded_fonts(data: bytes) -> bytes:
             continue
         seen.add(id(font))
         descendants = font.get('/DescendantFonts', [])
-        if len(descendants) != 1:
+        if hasattr(descendants, 'get_object'):
+            descendants = descendants.get_object()
+        if not isinstance(descendants, (list, tuple)) or len(descendants) != 1:
             continue
         descendant = descendants[0].get_object()
         descriptor = descendant.get('/FontDescriptor')
