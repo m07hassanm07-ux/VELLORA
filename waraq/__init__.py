@@ -1,3 +1,3 @@
 """VELLORA: independent PDF tools. No Adobe code or assets are used."""
 
-__version__ = "2.34.2"
+__version__ = "2.35.0"

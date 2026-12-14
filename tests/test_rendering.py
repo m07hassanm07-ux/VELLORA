@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QPoint, QPointF, Qt
@@ -100,6 +101,21 @@ class RenderingTests(unittest.TestCase):
         self.assertAlmostEqual(window.image_label.ratio,4600/5000,delta=.01)
         self.assertAlmostEqual(window.image_label.width(),4600,delta=3)
         self.assertFalse(window.image_label.pixmap().isNull())
+
+    def test_hidden_page_strip_defers_thumbnail_work(self):
+        writer=PdfWriter()
+        for _ in range(30):writer.add_blank_page(595,842)
+        output=BytesIO();writer.write(output)
+        window=MainWindow();self.addCleanup(lambda:(window.document.mark_saved(),window.close()))
+        window.document.import_bytes('many.pdf',output.getvalue());window.refresh()
+        self.assertTrue(window.sidebar.isHidden())
+        self.assertEqual(len(window.thumb_queue),30)
+        with patch.object(window.renderer,'submit') as submit:
+            window.next_thumbnail()
+            self.assertFalse(submit.called)
+            window.toggle_sidebar();window.thumb_timer.stop();window.next_thumbnail()
+            self.assertTrue(submit.called)
+            self.assertEqual(len(window.thumb_queue),29)
 
     def test_arabic_overlay_is_vector_pdf_with_visible_glyphs(self):
         data = text_overlay(595, 842, Overlay("مرحبًا بك في ورّاق PDF", "center", 26))

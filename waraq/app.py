@@ -124,6 +124,9 @@ QLabel#emptyText { font-size: 11pt; color: #687586; }
 QLabel#emptyMark { font-size: 46pt; font-weight: 750; background: #087a63; color: white; border-radius: 18px; }
 QLabel#startTitle { font-size: 11pt; font-weight: 700; color: #263445; }
 QLabel#startHint { font-size: 9pt; color: #7b8795; }
+QLabel#dashboardSection { color: #263445; font-size: 12pt; font-weight: 700; padding-top: 8px; }
+QListWidget#dashboardRecent { background: transparent; border: none; padding: 0; }
+QListWidget#dashboardRecent::item { margin: 3px 0; padding: 9px 12px; border-radius: 8px; }
 QSplitter::handle { background: #d8dde4; width: 1px; }
 QToolTip { background: #202832; color: white; border: none; padding: 5px; }
 """
@@ -139,6 +142,7 @@ QPushButton#primary { background: #087a63; border-color: #087a63; color: white; 
 QPushButton#headerAction { background: #344553; color: white; }
 QFrame#emptyCard { background: #1d2c35; border-color: #3b505e; }
 QLabel#emptyTitle, QLabel#startTitle { color: #eef4f7; }
+QLabel#dashboardSection { color: #eef4f7; }
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QListWidget { background: #21323c; color: #edf4f7; border-color: #48606c; }
 QListWidget::item { background: #263944; color: #dce8ed; border-color: #415963; }
 QListWidget::item:selected { background: #154d43; color: white; border-color: #42b99a; }
@@ -786,6 +790,8 @@ class MainWindow(QMainWindow):
     def toggle_sidebar(self):
         visible=self.sidebar.isHidden();self.sidebar.setVisible(visible)
         self.sidebar_toggle.setToolTip('إخفاء الصور المصغرة' if visible else 'إظهار الصور المصغرة وتنظيم الصفحات')
+        if visible and self.thumb_queue:self.thumb_timer.start()
+        elif not visible:self.thumb_timer.stop()
 
     def button(self, title, handler, primary=False):
         button = QPushButton(title)
@@ -823,8 +829,26 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(hint)
         features = QLabel("تحرير  •  OCR عربي وإنجليزي  •  نماذج وتوقيع  •  حماية وطباعة", objectName="subtle")
         features.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(features);layout.addWidget(card,0,Qt.AlignmentFlag.AlignCenter)
+        card_layout.addWidget(features)
+        card_layout.addWidget(QLabel('الملفات الحديثة',objectName='dashboardSection'))
+        self.dashboard_recent=QListWidget(objectName='dashboardRecent')
+        self.dashboard_recent.setMaximumHeight(205)
+        self.dashboard_recent.setAccessibleName('الملفات الحديثة في شاشة البداية')
+        self.dashboard_recent.itemActivated.connect(lambda item:self.open_recent(item.data(Qt.ItemDataRole.UserRole)))
+        card_layout.addWidget(self.dashboard_recent)
+        self.refresh_dashboard_recent()
+        layout.addWidget(card,0,Qt.AlignmentFlag.AlignCenter)
         return widget
+
+    def refresh_dashboard_recent(self):
+        if not hasattr(self,'dashboard_recent'):return
+        self.dashboard_recent.clear()
+        for path in self.recent_paths()[:4]:
+            item=QListWidgetItem(Path(path).name)
+            item.setData(Qt.ItemDataRole.UserRole,path)
+            item.setToolTip(path)
+            self.dashboard_recent.addItem(item)
+        self.dashboard_recent.setVisible(self.dashboard_recent.count()>0)
 
     def page_sidebar(self):
         sidebar = QFrame(objectName="sidebar")
@@ -843,6 +867,7 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(hint)
         layout.addWidget(top)
         self.pages = PageList()
+        self.pages.verticalScrollBar().valueChanged.connect(lambda *_:self.thumb_timer.start() if not self.sidebar.isHidden() and self.thumb_queue else None)
         self.pages.currentRowChanged.connect(self.schedule_preview)
         self.pages.itemSelectionChanged.connect(self.update_status)
         self.pages.model().rowsMoved.connect(self.pages_moved)
@@ -1162,6 +1187,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue('recent/files',recent[:10]);self.refresh_recent_menu()
 
     def refresh_recent_menu(self):
+        self.refresh_dashboard_recent()
         if not hasattr(self,'recent_menu'):return
         self.recent_menu.clear();paths=self.recent_paths()
         for path in paths:
@@ -1464,7 +1490,7 @@ class MainWindow(QMainWindow):
             self.schedule_preview()
             if self.view_mode!='single':self.rebuild_continuous_view()
         self.thumb_queue = list(range(count))
-        if count:
+        if count and not self.sidebar.isHidden():
             self.thumb_timer.start()
         self.update_status()
 
@@ -1507,11 +1533,16 @@ class MainWindow(QMainWindow):
         return render_image(self.pdf_for(page.source), page.index, scale, page.rotation)
 
     def next_thumbnail(self):
+        if self.sidebar.isHidden():self.thumb_timer.stop();return
         if self._thumb_inflight:return
         if not self.thumb_queue:
             self.thumb_timer.stop()
             return
-        index = self.thumb_queue.pop(0)
+        viewport=self.pages.viewport()
+        visible=[index for index in self.thumb_queue
+                 if self.pages.visualItemRect(self.pages.item(index)).intersects(viewport.rect())]
+        if not visible:self.thumb_timer.stop();return
+        index=visible[0];self.thumb_queue.remove(index)
         if index >= len(self.document.pages):
             return
         page = self.document.pages[index]
