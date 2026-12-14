@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 import unittest
 from PySide6.QtCore import QRectF
 from PySide6.QtWidgets import QApplication
@@ -9,6 +10,19 @@ from waraq.editing import inspect_page, prepare_page, edit_page
 from waraq.textlayout import group_text, find_matches, extract_text
 from waraq.editor_dialog import PageEditorDialog
 from waraq.rendering import ensure_font_support, render_image
+
+
+def embedded_font_fixture():
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    font=Path('C:/Windows/Fonts/arial.ttf')
+    if not font.is_file():raise unittest.SkipTest('Windows Arial font is unavailable')
+    pdfmetrics.registerFont(TTFont('VelloraTestEmbedded',str(font)))
+    output=BytesIO();page=canvas.Canvas(output,pagesize=(500,800))
+    page.setFont('VelloraTestEmbedded',16)
+    page.drawString(40,720,'OLD TEXT');page.drawString(40,650,'KEEP ME');page.save()
+    return output.getvalue()
 
 
 class TextLayoutTests(unittest.TestCase):
@@ -61,3 +75,22 @@ class TextLayoutTests(unittest.TestCase):
         text = extract_text(dialog.data)
         self.assertNotIn('OLD',text); self.assertIn('TEXT',text)
         dialog.reject()
+
+    def test_embedded_font_partial_edit_opens_whole_object(self):
+        dialog=PageEditorDialog(embedded_font_fixture())
+        try:
+            dialog.group_mode.setCurrentIndex(dialog.group_mode.findData('word'))
+            row=next(i for i,e in enumerate(dialog.entries) if e.text=='OLD')
+            dialog.objects.item(row).setSelected(True)
+            dialog.text.setPlainText('NEW')
+            dialog.apply_change()
+            self.assertEqual(dialog.group_mode.currentData(),'object')
+            self.assertIn('OLD TEXT',dialog.text.toPlainText())
+            self.assertIsNotNone(dialog.direct_editor)
+            dialog.text.setPlainText('NEW TEXT')
+            dialog.apply_change()
+            result=extract_text(dialog.data)
+            self.assertIn('NEW TEXT',result)
+            self.assertIn('KEEP ME',result)
+            self.assertNotIn('OLD TEXT',result)
+        finally:dialog.reject()

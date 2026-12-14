@@ -1372,6 +1372,20 @@ class PageEditorDialog(QDialog):
             return
         try:
             self.commit(self.draft if self.draft is not None else self.make_change())
+        except ValueError as exc:
+            if 'هذا الخط المضمّن لا يسمح بتعديل جزء' in str(exc):
+                selected=set(self.selected_indexes())
+                self.group_mode.setCurrentIndex(self.group_mode.findData('object'))
+                self.loading=True
+                self.objects.clearSelection()
+                for row,entry in enumerate(self.entries):
+                    if entry.kind=='text' and entry.index in selected:
+                        self.objects.item(row).setSelected(True)
+                self.loading=False
+                if self.objects.selectedItems():self.object_selected()
+                self.status.setText('الخط المضمّن يتطلب تعديل عنصر النص كاملًا. حُدد العنصر على الورقة؛ عدّل النص ثم اضغط تطبيق.')
+                return
+            QMessageBox.warning(self, 'تعذر التعديل', str(exc))
         except Exception as exc:
             QMessageBox.warning(self, 'تعذر التعديل', str(exc))
 
